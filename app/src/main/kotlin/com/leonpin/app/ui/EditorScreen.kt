@@ -1,0 +1,333 @@
+package com.leonpin.app.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.leonpin.app.media.AssetStore
+import com.leonpin.app.render.CanvasCompositor
+import com.leonpin.app.ui.components.BottomDock
+import com.leonpin.app.ui.components.BusyOverlay
+import com.leonpin.app.ui.components.CanvasStage
+import com.leonpin.app.ui.components.ExportSheetDialog
+import com.leonpin.app.ui.components.GridAdjustSubEditor
+import com.leonpin.app.ui.components.InfoDialog
+import com.leonpin.app.ui.components.MotionChoiceDialog
+import com.leonpin.app.ui.components.PhotoCardSubEditor
+import com.leonpin.app.ui.components.StickerSubEditor
+import com.leonpin.app.ui.components.TextSubEditor
+import com.leonpin.app.ui.components.ToastBanner
+import com.leonpin.app.ui.theme.LeonPinColors
+import com.leonpin.app.ui.theme.LeonPinLogo
+
+@Composable
+fun EditorScreen(
+    state: EditorViewModel,
+    compositor: CanvasCompositor,
+    assetStore: AssetStore,
+) {
+    var pendingPickTarget by remember { mutableStateOf<PendingImportTarget?>(null) }
+    var pendingPickSlotId by remember { mutableStateOf<String?>(null) }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        val target = pendingPickTarget
+        val slotId = pendingPickSlotId
+        pendingPickTarget = null
+        pendingPickSlotId = null
+        if (uri != null && target != null) {
+            state.onMediaPicked(uri = uri, target = target, slotId = slotId)
+        }
+    }
+
+    fun launchPicker(target: PendingImportTarget, slotId: String? = null) {
+        pendingPickTarget = target
+        pendingPickSlotId = slotId
+        mediaPicker.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LeonPinColors.Backdrop),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Minimalist Top Bar
+            EditorTopBar(
+                canUndo = state.canUndo,
+                hasAnimation = state.doc.hasAnyAnimation(),
+                isPlaying = state.isPlayingAnimation,
+                onInfoClick = { state.openInfoDialog() },
+                onUndoClick = { state.undo() },
+                onTogglePlay = { state.togglePlayback() },
+                onResetClick = { state.resetAll() },
+                onExportClick = { state.openExportSheet() },
+            )
+
+            // 2. Center Rounded WYSIWYG Canvas Card
+            CanvasStage(
+                doc = state.doc,
+                compositor = compositor,
+                assetStore = assetStore,
+                frameIndex = state.currentFrame,
+                totalFrames = state.effectiveTotalFrames(),
+                assetVersion = state.assetVersion,
+                selectedLayerId = state.selectedLayerId,
+                selectedSlotId = state.selectedSlotId,
+                isGridAdjustMode = state.isGridAdjustMode,
+                onTapEmptySlot = { slotId -> launchPicker(PendingImportTarget.SLOT, slotId) },
+                onSelectSlot = { slotId -> state.selectSlot(slotId) },
+                onReplaceSlot = { slotId -> launchPicker(PendingImportTarget.SLOT, slotId) },
+                onResetSlotCrop = { slotId -> state.resetSlotCrop(slotId) },
+                onClearSlot = { slotId -> state.clearSlot(slotId) },
+                onUpdateSlotTransform = { slotId, px, py, zoom ->
+                    state.updateSlotTransformLive(slotId, px, py, zoom)
+                },
+                onSelectLayer = { layerId -> state.selectLayer(layerId) },
+                onEditLayer = { layerId -> state.openLayerEditor(layerId) },
+                onDeleteLayer = { layerId -> state.deleteLayer(layerId) },
+                onUpdateLayerTransform = { layerId, x, y, scale, rot ->
+                    state.updateLayerTransformLive(layerId, x, y, scale, rot)
+                },
+                onUpdateDividerRatio = { nodeId, ratio ->
+                    state.updateDividerRatioLive(nodeId, ratio)
+                },
+                onGestureFinished = { state.commitGestureChanges() },
+                onClearSelection = { state.clearSelection() },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            )
+
+            // 3. Bottom Dock or Contextual Sub-Editor
+            when (state.activeSubEditor) {
+                SubEditorMode.GRID_ADJUST -> GridAdjustSubEditor(state = state)
+                SubEditorMode.TEXT -> TextSubEditor(state = state)
+                SubEditorMode.STICKER -> StickerSubEditor(state = state)
+                SubEditorMode.PHOTO_CARD -> PhotoCardSubEditor(state = state)
+                else -> BottomDock(
+                    state = state,
+                    assetStore = assetStore,
+                    onRequestMediaPick = { target -> launchPicker(target) },
+                )
+            }
+        }
+
+        // Floating toast pill
+        ToastBanner(
+            message = state.toastMessage,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp),
+        )
+
+        // Dialogs
+        when (state.activeSubEditor) {
+            SubEditorMode.EXPORT -> ExportSheetDialog(
+                hasAnimation = state.doc.hasAnyAnimation(),
+                exportState = state.exportState,
+                onSelectFormat = { format -> state.startExport(format) },
+                onDismiss = { state.dismissExportSheet() },
+            )
+            SubEditorMode.INFO -> InfoDialog(
+                onDismiss = { state.dismissInfoDialog() },
+            )
+            SubEditorMode.MOTION_CHOICE -> MotionChoiceDialog(
+                currentDynamicCount = state.doc.dynamicMediaCount(),
+                onChooseDynamic = { state.confirmMotionChoice(asDynamic = true) },
+                onChooseStatic = { state.confirmMotionChoice(asDynamic = false) },
+                onDismiss = { state.dismissMotionChoice() },
+            )
+            else -> Unit
+        }
+
+        // Translucent busy pill overlay during offline ONNX cutout / media extraction
+        BusyOverlay(
+            message = state.busyMessage,
+            progress = state.busyProgress,
+        )
+    }
+}
+
+@Composable
+private fun EditorTopBar(
+    canUndo: Boolean,
+    hasAnimation: Boolean,
+    isPlaying: Boolean,
+    onInfoClick: () -> Unit,
+    onUndoClick: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onResetClick: () -> Unit,
+    onExportClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // Left: Pixel-style LeonPin wordmark + small (i) icon
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            LeonPinLogo(height = 19.dp)
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onInfoClick),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Info,
+                    contentDescription = "关于来拼",
+                    tint = LeonPinColors.InkSecondary,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+
+        // Right: Circular Undo + Pill container (Play/Pause + 重置) + Sage • 导出 pill
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clickable(enabled = canUndo, onClick = onUndoClick),
+                shape = CircleShape,
+                color = LeonPinColors.Surface,
+                border = BorderStroke(1.dp, LeonPinColors.Border),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = "撤销",
+                        tint = if (canUndo) LeonPinColors.Ink else LeonPinColors.InkSecondary.copy(alpha = 0.35f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = LeonPinColors.Surface,
+                border = BorderStroke(1.dp, LeonPinColors.Border),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasAnimation) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onTogglePlay),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (isPlaying) "暂停预览" else "播放预览",
+                                tint = LeonPinColors.Primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(LeonPinColors.Border),
+                        )
+                    }
+
+                    Text(
+                        text = "重置",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onResetClick)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LeonPinColors.InkSecondary,
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .height(34.dp)
+                    .clickable(onClick = onExportClick),
+                shape = RoundedCornerShape(50),
+                color = LeonPinColors.Primary,
+                shadowElevation = 2.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFC5E5CF)),
+                    )
+                    Text(
+                        text = "导出",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}

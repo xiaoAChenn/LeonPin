@@ -1,0 +1,751 @@
+package com.leonpin.app.ui
+
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.leonpin.app.export.ExportFormat
+import com.leonpin.app.export.ExportResult
+import com.leonpin.app.export.MediaExporter
+import com.leonpin.app.media.AssetStore
+import com.leonpin.app.media.ExifInfo
+import com.leonpin.app.media.MediaImportService
+import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.model.CanvasAspect
+import com.leonpin.core.model.CanvasDocument
+import com.leonpin.core.model.CutoutStickerLayer
+import com.leonpin.core.model.ExifWatermarkConfig
+import com.leonpin.core.model.LayerItem
+import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
+import com.leonpin.core.model.PaperBackground
+import com.leonpin.core.model.PhotoCardLayer
+import com.leonpin.core.model.PhotoCardStyle
+import com.leonpin.core.model.SeamStyle
+import com.leonpin.core.model.SlotMedia
+import com.leonpin.core.model.SplitAxis
+import com.leonpin.core.model.TARGET_DYNAMIC_FPS
+import com.leonpin.core.model.TemplatePreset
+import com.leonpin.core.model.TextLayer
+import com.leonpin.core.model.UndoStack
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+import kotlin.math.roundToInt
+
+enum class MainTab(val label: String) {
+    COLLAGE("拼图"),
+    STYLE("风格"),
+}
+
+enum class StyleSubTab(val label: String) {
+    ASPECT("比例"),
+    SEAM("接缝"),
+    BACKGROUND("背景"),
+    LIVE("实况"),
+    WATERMARK("水印"),
+}
+
+enum class SubEditorMode {
+    NONE,
+    GRID_ADJUST,
+    TEXT,
+    STICKER,
+    PHOTO_CARD,
+    EXPORT,
+    INFO,
+    MOTION_CHOICE,
+}
+
+enum class PendingImportTarget {
+    SLOT,
+    CUTOUT_STICKER,
+    PHOTO_CARD_RAW,
+    PHOTO_CARD_PLAYER,
+}
+
+data class PendingMotionChoice(
+    val uri: Uri,
+    val target: PendingImportTarget,
+    val slotId: String? = null,
+)
+
+sealed interface ExportUiState {
+    data object Idle : ExportUiState
+    data class Exporting(val format: ExportFormat, val progress: Float) : ExportUiState
+    data class Success(val result: ExportResult) : ExportUiState
+    data class Error(val message: String) : ExportUiState
+}
+
+class EditorViewModel(
+    private val scope: CoroutineScope,
+    private val assetStore: AssetStore,
+    private val mediaImportService: MediaImportService,
+    private val exporter: MediaExporter,
+) {
+    private val undoStack = UndoStack(CanvasDocument())
+
+    var doc by mutableStateOf(undoStack.current)
+        private set
+
+    var canUndo by mutableStateOf(false)
+        private set
+
+    var mainTab by mutableStateOf(MainTab.COLLAGE)
+    var styleSubTab by mutableStateOf(StyleSubTab.ASPECT)
+
+    var selectedLayerId by mutableStateOf<String?>(null)
+        private set
+
+    var selectedSlotId by mutableStateOf<String?>(null)
+        private set
+
+    var activeSubEditor by mutableStateOf(SubEditorMode.NONE)
+        private set
+
+    val isGridAdjustMode: Boolean
+        get() = activeSubEditor == SubEditorMode.GRID_ADJUST
+
+    var isPlayingAnimation by mutableStateOf(true)
+        private set
+
+    var currentFrame by mutableIntStateOf(0)
+        private set
+
+    var assetVersion by mutableIntStateOf(0)
+        private set
+
+    var busyMessage by mutableStateOf<String?>(null)
+        private set
+
+    var busyProgress by mutableStateOf<Float?>(null)
+        private set
+
+    var toastMessage by mutableStateOf<String?>(null)
+        private set
+
+    var exportState by mutableStateOf<ExportUiState>(ExportUiState.Idle)
+        private set
+
+    var pendingMotionChoice by mutableStateOf<PendingMotionChoice?>(null)
+        private set
+
+    var showAddLayerMenu by mutableStateOf(false)
+
+    private var subEditorSnapshot: CanvasDocument? = null
+    private var hasAutoFilledExif = false
+    private var toastJob: Job? = null
+    private var exportJob: Job? = null
+
+    init {
+        startPlaybackLoop()
+    }
+
+    private fun startPlaybackLoop() {
+        scope.launch {
+            val frameIntervalMs = (1000L / TARGET_DYNAMIC_FPS).coerceAtLeast(50L)
+            while (isActive) {
+                delay(frameIntervalMs)
+                if (isPlayingAnimation && doc.hasAnyAnimation() && busyMessage == null) {
+                    val total = effectiveTotalFrames()
+                    if (total > 1) {
+                        currentFrame = (currentFrame + 1) % total
+                    }
+                }
+            }
+        }
+    }
+
+    fun effectiveTotalFrames(): Int {
+        val mediaFrames = doc.maxDynamicFrameCount()
+        if (mediaFrames > 1) return mediaFrames
+        return if (doc.hasAnyAnimation()) {
+            ((doc.dynamicDurationMs * TARGET_DYNAMIC_FPS) / 1000L).toInt().coerceIn(12, 36)
+        } else {
+            1
+        }
+    }
+
+    fun selectedLayer(): LayerItem? = doc.layers.firstOrNull { it.id == selectedLayerId }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        toastMessage = message
+        toastJob = scope.launch {
+            delay(2600L)
+            toastMessage = null
+        }
+    }
+
+    fun clearToast() {
+        toastJob?.cancel()
+        toastMessage = null
+    }
+
+    private fun commitDoc(newDoc: CanvasDocument) {
+        if (newDoc == doc) return
+        undoStack.push(newDoc)
+        doc = newDoc
+        canUndo = undoStack.canUndo
+    }
+
+    private fun previewDoc(newDoc: CanvasDocument) {
+        doc = newDoc
+    }
+
+    fun undo() {
+        if (!undoStack.canUndo) return
+        val restored = undoStack.undo()
+        doc = restored
+        canUndo = undoStack.canUndo
+        if (selectedLayerId != null && doc.layers.none { it.id == selectedLayerId }) {
+            selectedLayerId = null
+            if (activeSubEditor in setOf(SubEditorMode.TEXT, SubEditorMode.STICKER, SubEditorMode.PHOTO_CARD)) {
+                activeSubEditor = SubEditorMode.NONE
+            }
+        }
+        val validSlots = SplitTreeLayout.resolve(doc.splitRoot).slots.map { it.slotId }.toSet()
+        if (selectedSlotId != null && selectedSlotId !in validSlots) {
+            selectedSlotId = null
+        }
+        currentFrame = 0
+    }
+
+    fun resetAll() {
+        val fresh = CanvasDocument(
+            template = doc.template,
+            splitRoot = SplitTreeLayout.preset(doc.template),
+            aspect = doc.aspect,
+        )
+        undoStack.reset(fresh)
+        doc = fresh
+        canUndo = false
+        selectedLayerId = null
+        selectedSlotId = null
+        activeSubEditor = SubEditorMode.NONE
+        subEditorSnapshot = null
+        showAddLayerMenu = false
+        hasAutoFilledExif = false
+        currentFrame = 0
+        showToast("画布已重置")
+    }
+
+    // ---- Template & Grid ----
+
+    fun selectTemplate(preset: TemplatePreset) {
+        val newRoot = SplitTreeLayout.preset(preset)
+        val validIds = SplitTreeLayout.resolve(newRoot).slots.map { it.slotId }.toSet()
+        val keptMedia = doc.slotMedia.filterKeys { it in validIds }
+        val next = doc.copy(
+            template = preset,
+            splitRoot = newRoot,
+            slotMedia = keptMedia,
+        )
+        if (selectedSlotId != null && selectedSlotId !in validIds) {
+            selectedSlotId = validIds.firstOrNull()
+        }
+        if (isGridAdjustMode) {
+            previewDoc(next)
+        } else {
+            commitDoc(next)
+        }
+    }
+
+    fun enterGridAdjust() {
+        showAddLayerMenu = false
+        selectedLayerId = null
+        val slots = SplitTreeLayout.resolve(doc.splitRoot).slots
+        if (selectedSlotId == null || slots.none { it.slotId == selectedSlotId }) {
+            selectedSlotId = slots.firstOrNull()?.slotId
+        }
+        subEditorSnapshot = doc
+        activeSubEditor = SubEditorMode.GRID_ADJUST
+    }
+
+    fun updateDividerRatioLive(nodeId: String, newRatio: Float) {
+        val updatedRoot = SplitTreeLayout.updateRatio(doc.splitRoot, nodeId, newRatio)
+        previewDoc(doc.copy(splitRoot = updatedRoot))
+    }
+
+    fun splitSelectedSlot(axis: SplitAxis) {
+        val targetSlot = selectedSlotId ?: SplitTreeLayout.resolve(doc.splitRoot).slots.firstOrNull()?.slotId ?: return
+        val updatedRoot = SplitTreeLayout.splitSlot(doc.splitRoot, targetSlot, axis)
+        previewDoc(doc.copy(splitRoot = updatedRoot))
+    }
+
+    fun removeSelectedSlot() {
+        val slots = SplitTreeLayout.resolve(doc.splitRoot).slots
+        if (slots.size <= 1) {
+            showToast("至少保留 1 个网格")
+            return
+        }
+        val targetSlot = selectedSlotId ?: return
+        val updatedRoot = SplitTreeLayout.removeSlot(doc.splitRoot, targetSlot)
+        val remainingIds = SplitTreeLayout.resolve(updatedRoot).slots.map { it.slotId }.toSet()
+        val nextMedia = doc.slotMedia.filterKeys { it in remainingIds }
+        selectedSlotId = remainingIds.firstOrNull()
+        previewDoc(doc.copy(splitRoot = updatedRoot, slotMedia = nextMedia))
+    }
+
+    fun resetGridLayout() {
+        val freshRoot = SplitTreeLayout.preset(doc.template)
+        val validIds = SplitTreeLayout.resolve(freshRoot).slots.map { it.slotId }.toSet()
+        val keptMedia = doc.slotMedia.filterKeys { it in validIds }
+        selectedSlotId = validIds.firstOrNull()
+        previewDoc(doc.copy(splitRoot = freshRoot, slotMedia = keptMedia))
+    }
+
+    // ---- Slot Selection & Transform ----
+
+    fun selectSlot(slotId: String?) {
+        selectedSlotId = slotId
+        if (slotId != null) {
+            selectedLayerId = null
+            showAddLayerMenu = false
+        }
+    }
+
+    fun updateSlotTransformLive(slotId: String, panX: Float, panY: Float, zoom: Float) {
+        val existing = doc.slotMedia[slotId] ?: return
+        val clampedZoom = zoom.coerceIn(1f, 4f)
+        val maxPan = (clampedZoom - 1f) * 0.65f + 0.35f
+        val updated = existing.copy(
+            panX = panX.coerceIn(-maxPan, maxPan),
+            panY = panY.coerceIn(-maxPan, maxPan),
+            zoom = clampedZoom,
+        )
+        previewDoc(doc.copy(slotMedia = doc.slotMedia + (slotId to updated)))
+    }
+
+    fun commitGestureChanges() {
+        if (doc != undoStack.current && activeSubEditor == SubEditorMode.NONE) {
+            undoStack.push(doc)
+            canUndo = undoStack.canUndo
+        }
+    }
+
+    fun resetSlotCrop(slotId: String) {
+        val existing = doc.slotMedia[slotId] ?: return
+        val updated = existing.copy(panX = 0f, panY = 0f, zoom = 1f)
+        commitDoc(doc.copy(slotMedia = doc.slotMedia + (slotId to updated)))
+    }
+
+    fun clearSlot(slotId: String) {
+        if (!doc.slotMedia.containsKey(slotId)) return
+        commitDoc(doc.copy(slotMedia = doc.slotMedia - slotId))
+        selectedSlotId = null
+    }
+
+    // ---- Layer Management ----
+
+    fun selectLayer(layerId: String?) {
+        selectedLayerId = layerId
+        if (layerId != null) {
+            selectedSlotId = null
+            showAddLayerMenu = false
+        }
+    }
+
+    fun clearSelection() {
+        selectedLayerId = null
+        selectedSlotId = null
+        showAddLayerMenu = false
+    }
+
+    fun openLayerEditor(layerId: String) {
+        val target = doc.layers.firstOrNull { it.id == layerId } ?: return
+        selectedLayerId = layerId
+        selectedSlotId = null
+        showAddLayerMenu = false
+        subEditorSnapshot = doc
+        activeSubEditor = when (target) {
+            is TextLayer -> SubEditorMode.TEXT
+            is CutoutStickerLayer -> SubEditorMode.STICKER
+            is PhotoCardLayer -> SubEditorMode.PHOTO_CARD
+        }
+    }
+
+    fun addTextLayer() {
+        showAddLayerMenu = false
+        val newLayer = TextLayer(
+            id = "text_${UUID.randomUUID().toString().take(8)}",
+            text = "来拼日常",
+            x = 0.5f,
+            y = 0.52f,
+        )
+        val next = doc.copy(layers = doc.layers + newLayer)
+        commitDoc(next)
+        selectedLayerId = newLayer.id
+        selectedSlotId = null
+        subEditorSnapshot = doc
+        activeSubEditor = SubEditorMode.TEXT
+    }
+
+    fun deleteLayer(layerId: String) {
+        val nextLayers = doc.layers.filterNot { it.id == layerId }
+        if (nextLayers.size == doc.layers.size) return
+        commitDoc(doc.copy(layers = nextLayers))
+        if (selectedLayerId == layerId) {
+            selectedLayerId = null
+            if (activeSubEditor in setOf(SubEditorMode.TEXT, SubEditorMode.STICKER, SubEditorMode.PHOTO_CARD)) {
+                activeSubEditor = SubEditorMode.NONE
+                subEditorSnapshot = null
+            }
+        }
+    }
+
+    /** Moves layer toward front (higher z-index). */
+    fun moveLayerUp(layerId: String) {
+        val idx = doc.layers.indexOfFirst { it.id == layerId }
+        if (idx < 0 || idx >= doc.layers.lastIndex) return
+        val mutable = doc.layers.toMutableList()
+        val item = mutable.removeAt(idx)
+        mutable.add(idx + 1, item)
+        commitDoc(doc.copy(layers = mutable))
+    }
+
+    /** Moves layer toward back (lower z-index), enabling subject-over-text occlusion. */
+    fun moveLayerDown(layerId: String) {
+        val idx = doc.layers.indexOfFirst { it.id == layerId }
+        if (idx <= 0) return
+        val mutable = doc.layers.toMutableList()
+        val item = mutable.removeAt(idx)
+        mutable.add(idx - 1, item)
+        commitDoc(doc.copy(layers = mutable))
+    }
+
+    fun updateLayerTransformLive(
+        layerId: String,
+        x: Float,
+        y: Float,
+        scale: Float,
+        rotationDeg: Float,
+    ) {
+        val clampedX = x.coerceIn(0.04f, 0.96f)
+        val clampedY = y.coerceIn(0.04f, 0.96f)
+        val clampedScale = scale.coerceIn(0.15f, 2.6f)
+        val wrappedRot = ((rotationDeg + 180f) % 360f + 360f) % 360f - 180f
+        updateLayerLive(layerId) { layer ->
+            when (layer) {
+                is CutoutStickerLayer -> layer.copy(
+                    x = clampedX,
+                    y = clampedY,
+                    scale = clampedScale,
+                    rotationDeg = wrappedRot,
+                )
+                is PhotoCardLayer -> layer.copy(
+                    x = clampedX,
+                    y = clampedY,
+                    scale = clampedScale,
+                    rotationDeg = wrappedRot,
+                )
+                is TextLayer -> layer.copy(
+                    x = clampedX,
+                    y = clampedY,
+                    scale = clampedScale,
+                    rotationDeg = wrappedRot,
+                )
+            }
+        }
+    }
+
+    fun updateLayerLive(layerId: String, transform: (LayerItem) -> LayerItem) {
+        val updated = doc.layers.map { if (it.id == layerId) transform(it) else it }
+        previewDoc(doc.copy(layers = updated))
+    }
+
+    fun cancelSubEditor() {
+        subEditorSnapshot?.let { snapshot ->
+            doc = snapshot
+        }
+        subEditorSnapshot = null
+        activeSubEditor = SubEditorMode.NONE
+    }
+
+    fun confirmSubEditor() {
+        val baseline = subEditorSnapshot
+        subEditorSnapshot = null
+        activeSubEditor = SubEditorMode.NONE
+        if (baseline != null && doc != baseline) {
+            undoStack.push(doc)
+            canUndo = undoStack.canUndo
+        }
+    }
+
+    // ---- Style Actions ----
+
+    fun setAspect(aspect: CanvasAspect) = commitDoc(doc.copy(aspect = aspect))
+
+    fun setSeam(seam: SeamStyle) = commitDoc(doc.copy(seam = seam))
+
+    fun setBackground(background: PaperBackground) = commitDoc(doc.copy(background = background))
+
+    fun updateExifWatermark(transform: (ExifWatermarkConfig) -> ExifWatermarkConfig) {
+        commitDoc(doc.copy(exifWatermark = transform(doc.exifWatermark)))
+    }
+
+    fun togglePlayback() {
+        isPlayingAnimation = !isPlayingAnimation
+    }
+
+    // ---- Media Import & Motion Choice ----
+
+    fun onMediaPicked(uri: Uri, target: PendingImportTarget, slotId: String? = null) {
+        if (busyMessage != null) return
+        showAddLayerMenu = false
+        scope.launch {
+            busyMessage = "正在解析素材..."
+            busyProgress = null
+            val isDynamic = try {
+                withContext(Dispatchers.IO) {
+                    mediaImportService.probeIsDynamicOrMotionPhoto(uri)
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            busyMessage = null
+
+            if (isDynamic) {
+                val replacingDynamicSlot =
+                    target == PendingImportTarget.SLOT && slotId != null && doc.slotMedia[slotId]?.isDynamic == true
+                val canAllowDynamic = replacingDynamicSlot || doc.canAddDynamicMedia()
+                if (canAllowDynamic) {
+                    pendingMotionChoice = PendingMotionChoice(uri = uri, target = target, slotId = slotId)
+                    activeSubEditor = SubEditorMode.MOTION_CHOICE
+                } else {
+                    showToast("已达 $MAX_DYNAMIC_LAYERS 个动态素材上限，已自动导入静态首帧")
+                    executeImport(uri, target, slotId, preferDynamic = false, allowDynamic = false)
+                }
+            } else {
+                executeImport(uri, target, slotId, preferDynamic = false, allowDynamic = false)
+            }
+        }
+    }
+
+    fun confirmMotionChoice(asDynamic: Boolean) {
+        val pending = pendingMotionChoice ?: return
+        pendingMotionChoice = null
+        activeSubEditor = SubEditorMode.NONE
+        executeImport(
+            uri = pending.uri,
+            target = pending.target,
+            slotId = pending.slotId,
+            preferDynamic = asDynamic,
+            allowDynamic = asDynamic,
+        )
+    }
+
+    fun dismissMotionChoice() {
+        pendingMotionChoice = null
+        if (activeSubEditor == SubEditorMode.MOTION_CHOICE) {
+            activeSubEditor = SubEditorMode.NONE
+        }
+    }
+
+    private fun executeImport(
+        uri: Uri,
+        target: PendingImportTarget,
+        slotId: String?,
+        preferDynamic: Boolean,
+        allowDynamic: Boolean,
+    ) {
+        scope.launch {
+            val baseLabel = when (target) {
+                PendingImportTarget.CUTOUT_STICKER -> if (preferDynamic) "正在离线抠图动态序列" else "正在离线抠图"
+                else -> if (preferDynamic) "正在提取实况帧" else "正在导入照片"
+            }
+            busyMessage = "$baseLabel..."
+            busyProgress = 0.02f
+            try {
+                val imported = withContext(Dispatchers.IO) {
+                    when (target) {
+                        PendingImportTarget.SLOT -> mediaImportService.importSlotMedia(
+                            uri = uri,
+                            preferDynamic = preferDynamic,
+                            allowDynamic = allowDynamic,
+                            onProgress = { p ->
+                                scope.launch(Dispatchers.Main) {
+                                    busyProgress = p
+                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
+                                }
+                            },
+                        )
+                        PendingImportTarget.CUTOUT_STICKER -> mediaImportService.importCutoutSticker(
+                            uri = uri,
+                            preferDynamic = preferDynamic,
+                            allowDynamic = allowDynamic,
+                            onProgress = { p ->
+                                scope.launch(Dispatchers.Main) {
+                                    busyProgress = p
+                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
+                                }
+                            },
+                        )
+                        PendingImportTarget.PHOTO_CARD_RAW,
+                        PendingImportTarget.PHOTO_CARD_PLAYER -> mediaImportService.importPhotoCard(
+                            uri = uri,
+                            preferDynamic = preferDynamic,
+                            allowDynamic = allowDynamic,
+                            onProgress = { p ->
+                                scope.launch(Dispatchers.Main) {
+                                    busyProgress = p
+                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
+                                }
+                            },
+                        )
+                    }
+                }
+
+                val asset = imported.asset
+                assetVersion += 1
+                var updatedDoc = applyExifIfNeeded(doc, asset.exif)
+
+                when (target) {
+                    PendingImportTarget.SLOT -> {
+                        val resolvedSlot = slotId
+                            ?: SplitTreeLayout.resolve(updatedDoc.splitRoot).slots.firstOrNull {
+                                !updatedDoc.slotMedia.containsKey(it.slotId)
+                            }?.slotId
+                            ?: SplitTreeLayout.resolve(updatedDoc.splitRoot).slots.first().slotId
+                        val media = SlotMedia(
+                            assetId = asset.id,
+                            isDynamic = asset.isDynamic,
+                            frameCount = asset.frameCount,
+                        )
+                        updatedDoc = updatedDoc.copy(
+                            slotMedia = updatedDoc.slotMedia + (resolvedSlot to media),
+                        )
+                        commitDoc(updatedDoc)
+                        selectedSlotId = resolvedSlot
+                        selectedLayerId = null
+                    }
+
+                    PendingImportTarget.CUTOUT_STICKER -> {
+                        val offset = ((updatedDoc.layers.size % 4) - 1.5f) * 0.03f
+                        val sticker = CutoutStickerLayer(
+                            id = "sticker_${UUID.randomUUID().toString().take(8)}",
+                            assetId = asset.id,
+                            label = if (asset.isDynamic) "动态贴纸" else "抠图贴纸",
+                            x = (0.5f + offset).coerceIn(0.25f, 0.75f),
+                            y = (0.52f + offset).coerceIn(0.25f, 0.75f),
+                            isDynamic = asset.isDynamic,
+                            frameCount = asset.frameCount,
+                        )
+                        updatedDoc = updatedDoc.copy(layers = updatedDoc.layers + sticker)
+                        commitDoc(updatedDoc)
+                        selectedLayerId = sticker.id
+                        selectedSlotId = null
+                    }
+
+                    PendingImportTarget.PHOTO_CARD_RAW,
+                    PendingImportTarget.PHOTO_CARD_PLAYER -> {
+                        val isPlayer = target == PendingImportTarget.PHOTO_CARD_PLAYER
+                        val card = PhotoCardLayer(
+                            id = "card_${UUID.randomUUID().toString().take(8)}",
+                            assetId = asset.id,
+                            style = if (isPlayer) PhotoCardStyle.NOW_PLAYING else PhotoCardStyle.RAW_PHOTO,
+                            cardTitle = if (asset.isDynamic) "Live Moment" else "Now Playing",
+                            cardSubtitle = "来拼 · LeonPin",
+                            x = 0.5f,
+                            y = 0.48f,
+                            scale = if (isPlayer) 0.56f else 0.50f,
+                            isDynamic = asset.isDynamic,
+                            frameCount = asset.frameCount,
+                        )
+                        updatedDoc = updatedDoc.copy(layers = updatedDoc.layers + card)
+                        commitDoc(updatedDoc)
+                        selectedLayerId = card.id
+                        selectedSlotId = null
+                    }
+                }
+
+                if (asset.isDynamic) {
+                    isPlayingAnimation = true
+                    currentFrame = 0
+                    showToast("已导入动态素材 (${asset.frameCount} 帧)")
+                }
+            } catch (t: Throwable) {
+                showToast("导入失败：${t.message ?: "无法读取该素材"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
+        }
+    }
+
+    private fun applyExifIfNeeded(currentDoc: CanvasDocument, exif: ExifInfo?): CanvasDocument {
+        if (hasAutoFilledExif || exif == null) return currentDoc
+        val hasAny = !exif.coordinates.isNullOrBlank() ||
+            !exif.dateTime.isNullOrBlank() ||
+            !exif.focalLength.isNullOrBlank()
+        if (!hasAny) return currentDoc
+        hasAutoFilledExif = true
+        val prev = currentDoc.exifWatermark
+        return currentDoc.copy(
+            exifWatermark = prev.copy(
+                coordinates = exif.coordinates?.takeIf { it.isNotBlank() } ?: prev.coordinates,
+                dateTime = exif.dateTime?.takeIf { it.isNotBlank() } ?: prev.dateTime,
+                focalLength = exif.focalLength?.takeIf { it.isNotBlank() } ?: prev.focalLength,
+            ),
+        )
+    }
+
+    // ---- Info & Export ----
+
+    fun openInfoDialog() {
+        showAddLayerMenu = false
+        activeSubEditor = SubEditorMode.INFO
+    }
+
+    fun dismissInfoDialog() {
+        if (activeSubEditor == SubEditorMode.INFO) {
+            activeSubEditor = SubEditorMode.NONE
+        }
+    }
+
+    fun openExportSheet() {
+        showAddLayerMenu = false
+        selectedLayerId = null
+        selectedSlotId = null
+        exportState = ExportUiState.Idle
+        activeSubEditor = SubEditorMode.EXPORT
+    }
+
+    fun dismissExportSheet() {
+        if (exportState is ExportUiState.Exporting) return
+        exportState = ExportUiState.Idle
+        if (activeSubEditor == SubEditorMode.EXPORT) {
+            activeSubEditor = SubEditorMode.NONE
+        }
+    }
+
+    fun startExport(format: ExportFormat) {
+        if (exportState is ExportUiState.Exporting) return
+        exportJob?.cancel()
+        exportState = ExportUiState.Exporting(format = format, progress = 0.02f)
+        exportJob = scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    exporter.export(
+                        doc = doc,
+                        assetStore = assetStore,
+                        format = format,
+                        onProgress = { progress ->
+                            scope.launch(Dispatchers.Main) {
+                                exportState = ExportUiState.Exporting(format = format, progress = progress)
+                            }
+                        },
+                    )
+                }
+                exportState = ExportUiState.Success(result)
+            } catch (t: Throwable) {
+                exportState = ExportUiState.Error(t.message ?: "导出时发生未知错误")
+            }
+        }
+    }
+}

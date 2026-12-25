@@ -1,0 +1,221 @@
+package com.leonpin.app.media
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.LruCache
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class ExifInfo(
+    val coordinates: String?,
+    val dateTime: String?,
+    val focalLength: String?,
+)
+
+data class LoadedAsset(
+    val id: String,
+    val isDynamic: Boolean,
+    val isCutout: Boolean,
+    val frameCount: Int,
+    val width: Int,
+    val height: Int,
+    val exif: ExifInfo? = null,
+)
+
+internal object AssetStoreMath {
+    fun wrapFrameIndex(frameIndex: Int, frameCount: Int): Int {
+        if (frameCount <= 0) return 0
+        val mod = frameIndex % frameCount
+        return if (mod < 0) mod + frameCount else mod
+    }
+
+    fun computeScaledDimensions(width: Int, height: Int, maxDim: Int): Pair<Int, Int> {
+        if (width <= 0 || height <= 0 || maxDim <= 0) return width to height
+        val longest = max(width, height)
+        if (longest <= maxDim) return width to height
+        val scale = maxDim.toFloat() / longest.toFloat()
+        val newW = (width * scale).roundToInt().coerceAtLeast(1)
+        val newH = (height * scale).roundToInt().coerceAtLeast(1)
+        return newW to newH
+    }
+
+    fun sanitizeId(assetId: String): String =
+        assetId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+}
+
+class AssetStore(private val context: Context) {
+
+    private val cacheRoot: File
+        get() = File(context.cacheDir, "leonpin_assets").apply { mkdirs() }
+
+    private val assets = ConcurrentHashMap<String, LoadedAsset>()
+    private val thumbnails = ConcurrentHashMap<String, Bitmap>()
+
+    private val ramCache: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(computeCacheBudgetKb()) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun getFrameBitmap(assetId: String, frameIndex: Int): Bitmap? {
+        val asset = assets[assetId] ?: return null
+        if (asset.frameCount <= 0) return null
+        val normalizedIndex = AssetStoreMath.wrapFrameIndex(frameIndex, asset.frameCount)
+        val key = frameKey(assetId, normalizedIndex)
+
+        ramCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return cached
+            ramCache.remove(key)
+        }
+
+        val file = frameFile(assetId, normalizedIndex)
+        if (!file.exists()) return null
+
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+        ramCache.put(key, decoded)
+        return decoded
+    }
+
+    fun getThumbnail(assetId: String): Bitmap? {
+        thumbnails[assetId]?.let { existing ->
+            if (!existing.isRecycled) return existing
+            thumbnails.remove(assetId)
+        }
+        val first = getFrameBitmap(assetId, 0) ?: return null
+        val thumb = createThumbnail(first)
+        thumbnails[assetId] = thumb
+        return thumb
+    }
+
+    fun getAsset(assetId: String): LoadedAsset? = assets[assetId]
+
+    fun putStaticBitmap(
+        assetId: String,
+        bitmap: Bitmap,
+        isCutout: Boolean,
+        exif: ExifInfo? = null,
+    ): LoadedAsset {
+        val safeBitmap = ensureSoftwareArgb8888(bitmap)
+        writeFrameToDisk(assetId, 0, safeBitmap, useLossless = isCutout)
+        ramCache.put(frameKey(assetId, 0), safeBitmap)
+        thumbnails[assetId] = createThumbnail(safeBitmap)
+
+        val asset = LoadedAsset(
+            id = assetId,
+            isDynamic = false,
+            isCutout = isCutout,
+            frameCount = 1,
+            width = safeBitmap.width,
+            height = safeBitmap.height,
+            exif = exif,
+        )
+        assets[assetId] = asset
+        return asset
+    }
+
+    fun putDynamicFrames(
+        assetId: String,
+        frames: List<Bitmap>,
+        isCutout: Boolean,
+        exif: ExifInfo? = null,
+    ): LoadedAsset {
+        require(frames.isNotEmpty()) { "Dynamic asset must contain at least one frame." }
+        val first = ensureSoftwareArgb8888(frames.first())
+        val dir = assetDir(assetId)
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { it.delete() }
+        }
+        dir.mkdirs()
+
+        frames.forEachIndexed { index, frame ->
+            val safe = if (index == 0) first else ensureSoftwareArgb8888(frame)
+            writeFrameToDisk(assetId, index, safe, useLossless = false)
+            ramCache.put(frameKey(assetId, index), safe)
+        }
+        thumbnails[assetId] = createThumbnail(first)
+
+        val asset = LoadedAsset(
+            id = assetId,
+            isDynamic = frames.size > 1,
+            isCutout = isCutout,
+            frameCount = frames.size,
+            width = first.width,
+            height = first.height,
+            exif = exif,
+        )
+        assets[assetId] = asset
+        return asset
+    }
+
+    fun clearAll() {
+        ramCache.evictAll()
+        thumbnails.clear()
+        assets.clear()
+        val root = File(context.cacheDir, "leonpin_assets")
+        if (root.exists()) {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun frameKey(assetId: String, frameIndex: Int): String = "$assetId#$frameIndex"
+
+    private fun assetDir(assetId: String): File =
+        File(cacheRoot, AssetStoreMath.sanitizeId(assetId))
+
+    private fun frameFile(assetId: String, frameIndex: Int): File =
+        File(assetDir(assetId), "f_$frameIndex.img")
+
+    private fun writeFrameToDisk(
+        assetId: String,
+        frameIndex: Int,
+        bitmap: Bitmap,
+        useLossless: Boolean,
+    ) {
+        val dir = assetDir(assetId)
+        if (!dir.exists()) dir.mkdirs()
+        val file = frameFile(assetId, frameIndex)
+        FileOutputStream(file).use { out ->
+            if (useLossless) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out)
+                } else {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 92, out)
+                } else {
+                    @Suppress("DEPRECATION")
+                    bitmap.compress(Bitmap.CompressFormat.WEBP, 92, out)
+                }
+            }
+        }
+    }
+
+    private fun ensureSoftwareArgb8888(bitmap: Bitmap): Bitmap {
+        if (bitmap.config == Bitmap.Config.ARGB_8888) return bitmap
+        return bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+    }
+
+    private fun createThumbnail(source: Bitmap): Bitmap {
+        val (tw, th) = AssetStoreMath.computeScaledDimensions(source.width, source.height, THUMBNAIL_MAX_DIM)
+        if (tw == source.width && th == source.height) return source
+        return Bitmap.createScaledBitmap(source, tw, th, true)
+    }
+
+    companion object {
+        private const val THUMBNAIL_MAX_DIM = 240
+
+        private fun computeCacheBudgetKb(): Int {
+            val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+            return (maxMemoryKb / 5).coerceIn(24 * 1024, 96 * 1024)
+        }
+    }
+}

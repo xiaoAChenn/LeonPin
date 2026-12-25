@@ -1,0 +1,55 @@
+name: Build Debug APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache u2netp.onnx model
+        id: cache-u2netp
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/models/u2netp.onnx
+          key: u2netp-onnx-309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8
+
+      - name: Download and verify u2netp.onnx
+        run: |
+          mkdir -p app/src/main/assets/models
+          MODEL_PATH="app/src/main/assets/models/u2netp.onnx"
+          EXPECTED_SHA256="309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
+          if [ ! -f "$MODEL_PATH" ]; then
+            curl -fL --retry 3 --retry-delay 2 \
+              "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx" \
+              -o "$MODEL_PATH"
+          fi
+          echo "${EXPECTED_SHA256}  ${MODEL_PATH}" | sha256sum -c -
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Run tests and assemble debug APK
+        run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeonPin-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

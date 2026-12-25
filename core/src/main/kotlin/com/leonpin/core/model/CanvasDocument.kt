@@ -1,0 +1,258 @@
+package com.leonpin.core.model
+
+import com.leonpin.core.layout.SplitTreeLayout
+
+const val MAX_DYNAMIC_LAYERS = 3
+const val MAX_DYNAMIC_DURATION_MS = 3000L
+const val TARGET_DYNAMIC_FPS = 12
+
+enum class CanvasAspect(
+    val label: String,
+    val ratioWidth: Float,
+    val ratioHeight: Float,
+) {
+    RATIO_3_4("3:4", 3f, 4f),
+    RATIO_1_1("1:1", 1f, 1f),
+    RATIO_9_16("9:16", 9f, 16f),
+    RATIO_4_3("4:3", 4f, 3f),
+}
+
+enum class SeamStyle(val label: String) {
+    NONE("无"),
+    THIN_WHITE("细白"),
+    WIDE_WHITE("宽边"),
+    THIN_BLACK("细黑"),
+    WIDE_BLACK("黑边"),
+    BINDER_RINGS("活页"),
+    TORN_PAPER("手撕"),
+}
+
+enum class PaperBackground(
+    val label: String,
+    val colorArgb: Long,
+) {
+    SOLID_WHITE("纯白", 0xFFFDFDFB),
+    CREAM_PAPER("米白纸", 0xFFF5F1E6),
+    GRID_PAPER("方格纸", 0xFFF2EFE5),
+    DOT_PAPER("点阵纸", 0xFFF3F4EE),
+    SAGE_TINT("鼠尾草", 0xFFE6EDE6),
+    CHARCOAL("墨黑", 0xFF1E2220),
+}
+
+enum class SplitAxis {
+    HORIZONTAL,
+    VERTICAL,
+}
+
+sealed interface SplitNode {
+    val id: String
+
+    data class Leaf(
+        override val id: String,
+        val slotId: String,
+    ) : SplitNode
+
+    data class Split(
+        override val id: String,
+        val axis: SplitAxis,
+        val ratio: Float,
+        val first: SplitNode,
+        val second: SplitNode,
+    ) : SplitNode
+}
+
+enum class TemplatePreset(
+    val id: String,
+    val label: String,
+) {
+    SINGLE("single", "单图"),
+    QUAD("quad", "四格"),
+    H_DUO("h_duo", "上下"),
+    V_DUO("v_duo", "左右"),
+    TRIPLE_TOP("triple", "三格"),
+    FIVE_GRID("five", "五格"),
+    WIDE("wide", "宽幅"),
+    FILMSTRIP("film", "胶片"),
+    NINE_GRID("nine", "九格"),
+}
+
+data class SlotMedia(
+    val assetId: String,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val zoom: Float = 1f,
+    val isDynamic: Boolean = false,
+    val frameCount: Int = 1,
+)
+
+enum class StickerEffectType(val label: String) {
+    NONE("关"),
+    EDGE_FIT("贴边"),
+    AFTERIMAGE_SOFT("柔光"),
+    AFTERIMAGE_STREAK("光丝"),
+    ASCII("ASCII"),
+}
+
+enum class PhotoCardStyle(val label: String) {
+    RAW_PHOTO("原片"),
+    NOW_PLAYING("播放器"),
+}
+
+enum class TextPathMode(val label: String) {
+    STRAIGHT("直线"),
+    CIRCULAR_ARC("环形"),
+}
+
+enum class TextFontStyle(val label: String) {
+    SANS("圆体"),
+    SERIF("宋体"),
+    MONO("等宽"),
+    CURSIVE("手写"),
+    PIXEL("像素"),
+}
+
+enum class TextAlignMode(val label: String) {
+    LEFT("左对齐"),
+    CENTER("居中"),
+    RIGHT("右对齐"),
+}
+
+enum class TextMotionEffect(val label: String) {
+    NONE("无"),
+    BREATHE("呼吸"),
+    SWAY("轻摆"),
+    GLOW("浮光"),
+    JITTER("微抖"),
+    RIPPLE("水光"),
+    TRAIL("残影"),
+    ORBIT("环绕"),
+}
+
+sealed interface LayerItem {
+    val id: String
+    val x: Float
+    val y: Float
+    val scale: Float
+    val rotationDeg: Float
+    val isDynamic: Boolean
+}
+
+data class CutoutStickerLayer(
+    override val id: String,
+    val assetId: String,
+    val label: String = "贴纸",
+    override val x: Float = 0.5f,
+    override val y: Float = 0.5f,
+    override val scale: Float = 0.48f,
+    override val rotationDeg: Float = 0f,
+    val borderEnabled: Boolean = true,
+    val borderWidthRatio: Float = 0.035f,
+    val borderColorArgb: Long = 0xFFFFFFFF,
+    val shadowEnabled: Boolean = true,
+    val effect: StickerEffectType = StickerEffectType.NONE,
+    val effectAngleDeg: Float = 0f,
+    val effectIntensity: Float = 0.35f,
+    override val isDynamic: Boolean = false,
+    val frameCount: Int = 1,
+) : LayerItem
+
+data class PhotoCardLayer(
+    override val id: String,
+    val assetId: String,
+    val style: PhotoCardStyle = PhotoCardStyle.RAW_PHOTO,
+    val cardTitle: String = "Now Playing",
+    val cardSubtitle: String = "LeonPin Live",
+    val progress: Float = 0.58f,
+    override val x: Float = 0.5f,
+    override val y: Float = 0.45f,
+    override val scale: Float = 0.52f,
+    override val rotationDeg: Float = 0f,
+    val shadowEnabled: Boolean = true,
+    override val isDynamic: Boolean = false,
+    val frameCount: Int = 1,
+) : LayerItem
+
+data class TextLayer(
+    override val id: String,
+    val text: String,
+    val fontStyle: TextFontStyle = TextFontStyle.SANS,
+    val fontSizeSp: Float = 36f,
+    val align: TextAlignMode = TextAlignMode.CENTER,
+    val textColorArgb: Long = 0xFF1F2722,
+    val bgColorArgb: Long? = null,
+    val pathMode: TextPathMode = TextPathMode.STRAIGHT,
+    val arcSweepDeg: Float = 240f,
+    val arcRadiusRatio: Float = 0.28f,
+    val motionEffect: TextMotionEffect = TextMotionEffect.NONE,
+    val motionIntensity: Float = 0.5f,
+    override val x: Float = 0.5f,
+    override val y: Float = 0.5f,
+    override val scale: Float = 1f,
+    override val rotationDeg: Float = 0f,
+) : LayerItem {
+    override val isDynamic: Boolean
+        get() = motionEffect != TextMotionEffect.NONE
+}
+
+data class ExifWatermarkConfig(
+    val enabled: Boolean = false,
+    val coordinates: String = "39.91°N  116.39°E",
+    val dateTime: String = "2026.12.25  16:50",
+    val focalLength: String = "24 MM",
+    val locationTitle: String = "BEIJING",
+    val textColorArgb: Long = 0xFFFDFDFB,
+)
+
+data class CanvasDocument(
+    val template: TemplatePreset = TemplatePreset.QUAD,
+    val splitRoot: SplitNode = SplitTreeLayout.preset(TemplatePreset.QUAD),
+    val aspect: CanvasAspect = CanvasAspect.RATIO_3_4,
+    val seam: SeamStyle = SeamStyle.THIN_WHITE,
+    val background: PaperBackground = PaperBackground.GRID_PAPER,
+    val slotMedia: Map<String, SlotMedia> = emptyMap(),
+    val layers: List<LayerItem> = emptyList(),
+    val exifWatermark: ExifWatermarkConfig = ExifWatermarkConfig(),
+    val dynamicDurationMs: Long = MAX_DYNAMIC_DURATION_MS,
+) {
+    fun dynamicMediaCount(): Int {
+        val dynamicSlots = slotMedia.values.count { it.isDynamic }
+        val dynamicLayers = layers.count { layer ->
+            (layer is CutoutStickerLayer || layer is PhotoCardLayer) && layer.isDynamic
+        }
+        return dynamicSlots + dynamicLayers
+    }
+
+    fun hasAnyAnimation(): Boolean =
+        dynamicMediaCount() > 0 || layers.any { it.isDynamic }
+
+    fun canAddDynamicMedia(): Boolean =
+        dynamicMediaCount() < MAX_DYNAMIC_LAYERS
+
+    fun maxDynamicFrameCount(): Int {
+        var maxFrames = 1
+        for (media in slotMedia.values) {
+            if (media.isDynamic && media.frameCount > maxFrames) {
+                maxFrames = media.frameCount
+            }
+        }
+        for (layer in layers) {
+            when (layer) {
+                is CutoutStickerLayer -> if (layer.isDynamic && layer.frameCount > maxFrames) {
+                    maxFrames = layer.frameCount
+                }
+                is PhotoCardLayer -> if (layer.isDynamic && layer.frameCount > maxFrames) {
+                    maxFrames = layer.frameCount
+                }
+                is TextLayer -> if (layer.isDynamic) {
+                    val textFrames = ((dynamicDurationMs * TARGET_DYNAMIC_FPS) / 1000L)
+                        .toInt()
+                        .coerceAtLeast(1)
+                    if (textFrames > maxFrames) {
+                        maxFrames = textFrames
+                    }
+                }
+            }
+        }
+        return maxFrames
+    }
+}

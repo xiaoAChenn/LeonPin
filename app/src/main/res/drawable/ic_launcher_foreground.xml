@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pixel-feel soft sage shadow blocks behind LP -->
+    <path
+        android:fillColor="#DCE5DA"
+        android:pathData="M31,37h6v36h18v6h-24z" />
+    <path
+        android:fillColor="#DCE5DA"
+        android:pathData="M59,37h18v6h6v12h-6v6h-12v18h-6z M65,43h12v12h-12z" />
+
+    <!-- Primary sage forest green pixel 'L' -->
+    <path
+        android:fillColor="#2E523D"
+        android:pathData="M28,34h7v35h-7z M28,69h23v7h-23z" />
+    <!-- Primary sage forest green pixel 'P' -->
+    <path
+        android:fillColor="#2E523D"
+        android:pathData="M57,34h7v42h-7z M64,34h12v7h-12z M76,41h6v12h-6z M64,53h12v7h-12z" />
+    <!-- Subtle collage corner accent pixel -->
+    <path
+        android:fillColor="#4E7C60"
+        android:pathData="M75,69h7v7h-7z" />
+</vector>
