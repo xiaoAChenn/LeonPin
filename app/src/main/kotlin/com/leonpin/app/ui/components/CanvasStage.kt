@@ -757,32 +757,33 @@ fun CanvasStage(
                     }
                 }
 
-                // 8. Phase 2 Canvas Eyedropper overlay
+                // 8. Phase 2 Canvas Eyedropper overlay (pointerInput on background sibling so bottom button stays clickable)
                 if (isEyedropperActive) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(canvasPxW, canvasPxH) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    down.consume()
-                                    onSampleEyedropper(
-                                        (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
-                                        (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
-                                    )
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) break
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(canvasPxW, canvasPxH) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
                                         onSampleEyedropper(
-                                            (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
-                                            (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                            (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                            (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
                                         )
-                                        change.consume()
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!change.pressed) break
+                                            onSampleEyedropper(
+                                                (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                                (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                            )
+                                            change.consume()
+                                        }
                                     }
-                                }
-                            },
-                    ) {
+                                },
+                        )
                         val px = (eyedropperPos.x * canvasPxW).roundToInt()
                         val py = (eyedropperPos.y * canvasPxH).roundToInt()
                         val sampleColor = Color(eyedropperColorArgb ?: 0xFFE69D25L)
@@ -842,50 +843,51 @@ fun CanvasStage(
                     }
                 }
 
-                // 9. Phase 2 Freehand Text Path Drawing overlay
+                // 9. Phase 2 Freehand Text Path Drawing overlay (pointerInput on background sibling so bottom pills stay clickable)
                 if (isFreehandDrawingActive) {
                     var draftPoints by remember { mutableStateOf<List<NormalizedPoint>>(emptyList()) }
                     val activeTextLayer = doc.layers.firstOrNull { it.id == selectedLayerId } as? TextLayer
                     val previewPts = if (draftPoints.size >= 2) draftPoints else activeTextLayer?.freehandPoints.orEmpty()
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(canvasPxW, canvasPxH) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    down.consume()
-                                    val stroke = mutableListOf(
-                                        NormalizedPoint(
-                                            (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
-                                            (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
-                                        ),
-                                    )
-                                    draftPoints = stroke.toList()
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) break
-                                        val pt = NormalizedPoint(
-                                            (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
-                                            (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(canvasPxW, canvasPxH) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        val stroke = mutableListOf(
+                                            NormalizedPoint(
+                                                (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                                (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                            ),
                                         )
-                                        val last = stroke.last()
-                                        if (hypot(pt.x - last.x, pt.y - last.y) >= 0.012f) {
-                                            stroke.add(pt)
-                                            draftPoints = stroke.toList()
-                                            if (stroke.size >= 2) {
-                                                onUpdateFreehandPath(stroke.toList())
+                                        draftPoints = stroke.toList()
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!change.pressed) break
+                                            val pt = NormalizedPoint(
+                                                (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                                (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                            )
+                                            val last = stroke.last()
+                                            if (hypot(pt.x - last.x, pt.y - last.y) >= 0.012f) {
+                                                stroke.add(pt)
+                                                draftPoints = stroke.toList()
+                                                if (stroke.size >= 2) {
+                                                    onUpdateFreehandPath(stroke.toList())
+                                                }
                                             }
+                                            change.consume()
                                         }
-                                        change.consume()
+                                        if (stroke.size >= 2) {
+                                            onUpdateFreehandPath(stroke.toList())
+                                        }
                                     }
-                                    if (stroke.size >= 2) {
-                                        onUpdateFreehandPath(stroke.toList())
-                                    }
-                                }
-                            },
-                    ) {
+                                },
+                        )
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             if (previewPts.size >= 2) {
                                 val guide = Path().apply {
