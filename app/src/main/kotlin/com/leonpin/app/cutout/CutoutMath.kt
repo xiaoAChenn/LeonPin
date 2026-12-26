@@ -4,7 +4,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-internal data class CropBounds(
+data class CropBounds(
     val left: Int,
     val top: Int,
     val right: Int,
