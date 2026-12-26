@@ -20,6 +20,7 @@ data class CutoutBundle(
     val source: Bitmap,
     val autoMask: Bitmap,
     val croppedResult: Bitmap,
+    val cropBounds: CropBounds,
 )
 
 data class DynamicCutoutBundle(
@@ -27,6 +28,7 @@ data class DynamicCutoutBundle(
     val autoMasks320: List<ByteArray>,
     val rgbSamples320: List<IntArray>,
     val croppedFrames: List<Bitmap>,
+    val cropBounds: CropBounds,
 )
 
 class OnnxCutoutEngine(private val context: Context) {
@@ -46,11 +48,12 @@ class OnnxCutoutEngine(private val context: Context) {
     suspend fun cutoutBitmapWithMask(source: Bitmap): CutoutBundle = withContext(Dispatchers.Default) {
         val working = prepareWorkingBitmap(source, MAX_SINGLE_DIM)
         val autoMask = generateAlphaMask(working)
-        val cropped = composeCutoutFromMask(working, autoMask)
+        val (cropped, bounds) = composeCutoutFromMaskWithBounds(working, autoMask)
         CutoutBundle(
             source = working,
             autoMask = autoMask,
             croppedResult = cropped,
+            cropBounds = bounds,
         )
     }
 
@@ -101,7 +104,7 @@ class OnnxCutoutEngine(private val context: Context) {
             height = MODEL_INPUT_SIZE,
         )
 
-        val croppedFrames = composeDynamicFramesFromMasks(
+        val (croppedFrames, unifiedBounds) = composeDynamicFramesWithBounds(
             sourceFrames = sourceFrames,
             masks320 = stabilizedMasks,
             maskWidth = MODEL_INPUT_SIZE,
@@ -113,6 +116,7 @@ class OnnxCutoutEngine(private val context: Context) {
             autoMasks320 = stabilizedMasks,
             rgbSamples320 = rgbSamples320,
             croppedFrames = croppedFrames,
+            cropBounds = unifiedBounds,
         )
     }
 
@@ -471,8 +475,22 @@ class OnnxCutoutEngine(private val context: Context) {
             maskWidth: Int = MODEL_INPUT_SIZE,
             maskHeight: Int = MODEL_INPUT_SIZE,
             onProgress: (Int, Int) -> Unit = { _, _ -> },
-        ): List<Bitmap> {
-            if (sourceFrames.isEmpty()) return emptyList()
+        ): List<Bitmap> = composeDynamicFramesWithBounds(
+            sourceFrames = sourceFrames,
+            masks320 = masks320,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
+            onProgress = onProgress,
+        ).first
+
+        fun composeDynamicFramesWithBounds(
+            sourceFrames: List<Bitmap>,
+            masks320: List<ByteArray>,
+            maskWidth: Int = MODEL_INPUT_SIZE,
+            maskHeight: Int = MODEL_INPUT_SIZE,
+            onProgress: (Int, Int) -> Unit = { _, _ -> },
+        ): Pair<List<Bitmap>, CropBounds> {
+            if (sourceFrames.isEmpty()) return emptyList<Bitmap>() to CropBounds(0, 0, 1, 1)
             val baseW = sourceFrames.first().width
             val baseH = sourceFrames.first().height
             val maskedFrames = ArrayList<Bitmap>(sourceFrames.size)
@@ -513,16 +531,20 @@ class OnnxCutoutEngine(private val context: Context) {
             val unified = CutoutMath.unionBounds(validBoxes, baseW, baseH)
                 ?: CropBounds(0, 0, baseW, baseH)
             if (unified.left == 0 && unified.top == 0 && unified.right == baseW && unified.bottom == baseH) {
-                return maskedFrames
+                return maskedFrames to unified
             }
-            return maskedFrames.map { masked ->
+            val cropped = maskedFrames.map { masked ->
                 Bitmap.createBitmap(masked, unified.left, unified.top, unified.width, unified.height).also {
                     masked.recycle()
                 }
             }
+            return cropped to unified
         }
 
-        fun composeCutoutFromMask(source: Bitmap, mask: Bitmap): Bitmap {
+        fun composeCutoutFromMask(source: Bitmap, mask: Bitmap): Bitmap =
+            composeCutoutFromMaskWithBounds(source, mask).first
+
+        fun composeCutoutFromMaskWithBounds(source: Bitmap, mask: Bitmap): Pair<Bitmap, CropBounds> {
             val w = source.width
             val h = source.height
             val alignedMask = if (mask.width == w && mask.height == h) {
@@ -548,13 +570,14 @@ class OnnxCutoutEngine(private val context: Context) {
             full.setPixels(outPixels, 0, w, 0, 0, w, h)
             val bounds = CutoutMath.computeForegroundBounds(outPixels, w, h)
                 ?: CropBounds(0, 0, w, h)
-            return if (bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h) {
+            val result = if (bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h) {
                 full
             } else {
                 Bitmap.createBitmap(full, bounds.left, bounds.top, bounds.width, bounds.height).also {
                     full.recycle()
                 }
             }
+            return result to bounds
         }
     }
 }

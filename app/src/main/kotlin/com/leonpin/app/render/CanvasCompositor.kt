@@ -20,6 +20,8 @@ import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.AssetStoreMath
 import com.leonpin.core.layout.DividerHandle
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.model.AsciiStyle
+import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.ExifWatermarkConfig
@@ -29,11 +31,13 @@ import com.leonpin.core.model.PhotoCardStyle
 import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.SlotMedia
 import com.leonpin.core.model.SplitAxis
+import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.StickerEffectType
 import com.leonpin.core.model.TextAlignMode
 import com.leonpin.core.model.TextFontStyle
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextPathMode
+import com.leonpin.core.model.WatermarkStyle
 import com.leonpin.core.text.TextAnimationEvaluator
 import kotlin.math.PI
 import kotlin.math.abs
@@ -80,19 +84,21 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             wrapped.toFloat() / totalFrames.toFloat()
         }
 
-        // 1~3. Paper background + Grid slots + Seams (optionally blurred behind foreground layers)
-        val blurAmount = doc.backgroundBlurIntensity.coerceIn(0f, 1f)
-        if (blurAmount > 0.01f) {
-            val blurredBg = getOrRenderBlurredBackground(
+        // 1~3. Paper background + Grid slots + Seams (optionally filtered behind foreground layers)
+        val activeFilter = doc.effectiveBackgroundFilter()
+        val filterAmount = doc.effectiveBackgroundFilterIntensity()
+        if (activeFilter != BackgroundPhotoFilter.NONE && filterAmount > 0.01f) {
+            val filteredBg = getOrRenderFilteredBackground(
                 width = width,
                 height = height,
                 doc = doc,
                 assetStore = assetStore,
                 frameIndex = frameIndex,
                 isExport = isExport,
-                blurAmount = blurAmount,
+                filter = activeFilter,
+                intensity = filterAmount,
             )
-            canvas.drawBitmap(blurredBg, null, RectF(0f, 0f, wf, hf), bitmapPaint)
+            canvas.drawBitmap(filteredBg, null, RectF(0f, 0f, wf, hf), bitmapPaint)
         } else {
             renderBackgroundAndGrid(
                 canvas = canvas,
@@ -254,25 +260,31 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         }
     }
 
-    private fun getOrRenderBlurredBackground(
+    private fun getOrRenderFilteredBackground(
         width: Int,
         height: Int,
         doc: CanvasDocument,
         assetStore: AssetStore,
         frameIndex: Int,
         isExport: Boolean,
-        blurAmount: Float,
+        filter: BackgroundPhotoFilter,
+        intensity: Float,
     ): Bitmap {
-        val scale = if (isExport) 0.25f else 0.28f
-        val smallW = (width * scale).roundToInt().coerceIn(48, 360)
-        val smallH = (height * scale).roundToInt().coerceIn(48, 480)
-        val blurRadius = (blurAmount * 14f).roundToInt().coerceIn(1, 14)
+        val highDetail = filter == BackgroundPhotoFilter.FLUTED_GLASS ||
+            filter == BackgroundPhotoFilter.BRUTAL_BW ||
+            filter == BackgroundPhotoFilter.BRUTAL_PURPLE
+        val maxW = if (highDetail) (if (isExport) 900 else 540) else 360
+        val maxH = if (highDetail) (if (isExport) 1200 else 720) else 480
+        val scale = if (highDetail) (if (isExport) 0.55f else 0.72f) else (if (isExport) 0.25f else 0.28f)
+        val smallW = (width * scale).roundToInt().coerceIn(48, maxW)
+        val smallH = (height * scale).roundToInt().coerceIn(48, maxH)
+        val intensityBucket = (intensity * 20f).roundToInt().coerceIn(1, 20)
 
         val bgSig = 31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
             doc.slotMedia.hashCode()
         val hasDynamicSlot = doc.slotMedia.values.any { it.isDynamic }
         val frameKey = if (hasDynamicSlot) frameIndex else 0
-        val cacheKey = "blurbg_${smallW}x${smallH}_${bgSig}_${frameKey}_${blurRadius}_${isExport}"
+        val cacheKey = "fltbg_${filter.ordinal}_${smallW}x${smallH}_${bgSig}_${frameKey}_${intensityBucket}_${isExport}"
 
         effectBitmapCache.get(cacheKey)?.let { cached ->
             if (!cached.isRecycled) return cached
@@ -290,9 +302,121 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             frameIndex = frameIndex,
             isExport = isExport,
         )
-        fastBoxBlurInPlace(buf, blurRadius, passes = 2)
+        when (filter) {
+            BackgroundPhotoFilter.BLUR -> {
+                val blurRadius = (intensity * 14f).roundToInt().coerceIn(1, 14)
+                fastBoxBlurInPlace(buf, blurRadius, passes = 2)
+            }
+            BackgroundPhotoFilter.FROSTED -> {
+                val blurRadius = (intensity * 8f).roundToInt().coerceIn(1, 9)
+                fastBoxBlurInPlace(buf, blurRadius, passes = 2)
+                applyFrostedGrainInPlace(buf, intensity)
+            }
+            BackgroundPhotoFilter.FLUTED_GLASS -> {
+                applyFlutedGlassInPlace(buf, intensity)
+            }
+            BackgroundPhotoFilter.BRUTAL_BW -> {
+                applyBrutalMonochromeInPlace(buf, intensity, purpleTint = false)
+            }
+            BackgroundPhotoFilter.BRUTAL_PURPLE -> {
+                applyBrutalMonochromeInPlace(buf, intensity, purpleTint = true)
+            }
+            BackgroundPhotoFilter.NONE -> Unit
+        }
         effectBitmapCache.put(cacheKey, buf)
         return buf
+    }
+
+    private fun applyFrostedGrainInPlace(bitmap: Bitmap, intensity: Float) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val px = IntArray(w * h)
+        bitmap.getPixels(px, 0, w, 0, 0, w, h)
+        val grainAmp = (10f + intensity * 26f)
+        val lift = (intensity * 18f).roundToInt()
+        for (i in px.indices) {
+            val p = px[i]
+            val n = (((deterministicHash(i * 37 + 13) and 0xFF) / 255f) - 0.5f) * grainAmp
+            val r = (((p ushr 16) and 0xFF) + lift + n).roundToInt().coerceIn(0, 255)
+            val g = (((p ushr 8) and 0xFF) + lift + n).roundToInt().coerceIn(0, 255)
+            val b = ((p and 0xFF) + lift + n).roundToInt().coerceIn(0, 255)
+            px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        bitmap.setPixels(px, 0, w, 0, 0, w, h)
+    }
+
+    private fun applyFlutedGlassInPlace(bitmap: Bitmap, intensity: Float) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) return
+        val blurR = (1f + intensity * 2.5f).roundToInt().coerceIn(1, 3)
+        fastBoxBlurInPlace(bitmap, blurR, passes = 1)
+        val src = IntArray(w * h)
+        val out = IntArray(w * h)
+        bitmap.getPixels(src, 0, w, 0, 0, w, h)
+
+        val ribCount = (18f + (1f - intensity) * 16f).coerceIn(16f, 34f)
+        val ribWidth = (w / ribCount).coerceAtLeast(4f)
+        val refractAmp = ribWidth * (0.28f + intensity * 0.42f)
+
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val u = (x % ribWidth) / ribWidth // 0..1 across each vertical flute
+                val wave = sin((u - 0.5f) * PI).toFloat()
+                val sampleX = (x + wave * refractAmp).roundToInt().coerceIn(0, w - 1)
+                val p = src[row + sampleX]
+                // Specular highlight along left flute shoulder + subtle dark groove at seam
+                val highlight = if (u < 0.14f) (1f - u / 0.14f) * 28f * intensity else 0f
+                val groove = if (u > 0.90f) -((u - 0.90f) / 0.10f) * 24f * intensity else 0f
+                val delta = (highlight + groove).roundToInt()
+                val r = (((p ushr 16) and 0xFF) + delta).coerceIn(0, 255)
+                val g = (((p ushr 8) and 0xFF) + delta).coerceIn(0, 255)
+                val b = ((p and 0xFF) + delta).coerceIn(0, 255)
+                out[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        bitmap.setPixels(out, 0, w, 0, 0, w, h)
+    }
+
+    private fun applyBrutalMonochromeInPlace(bitmap: Bitmap, intensity: Float, purpleTint: Boolean) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val px = IntArray(w * h)
+        bitmap.getPixels(px, 0, w, 0, 0, w, h)
+        val contrast = 1.15f + intensity * 1.15f
+        val grainAmp = 14f + intensity * 34f
+
+        for (i in px.indices) {
+            val p = px[i]
+            val r0 = (p ushr 16) and 0xFF
+            val g0 = (p ushr 8) and 0xFF
+            val b0 = p and 0xFF
+            val lum = (0.299f * r0 + 0.587f * g0 + 0.114f * b0) / 255f
+            val grain = (((deterministicHash(i * 53 + 7) and 0xFF) / 255f) - 0.5f) * (grainAmp / 255f)
+            val shaped = (((lum - 0.5f) * contrast + 0.5f) + grain).coerceIn(0f, 1f)
+            val tr: Int
+            val tg: Int
+            val tb: Int
+            if (purpleTint) {
+                // Deep plum shadow (#221138) to crisp lavender highlight (#EDE5FA)
+                tr = (34f + shaped * (237f - 34f)).roundToInt().coerceIn(0, 255)
+                tg = (17f + shaped * (229f - 17f)).roundToInt().coerceIn(0, 255)
+                tb = (56f + shaped * (250f - 56f)).roundToInt().coerceIn(0, 255)
+            } else {
+                val v = (shaped * 255f).roundToInt().coerceIn(0, 255)
+                tr = v
+                tg = v
+                tb = v
+            }
+            // Blend from original by intensity (at intensity=1 full monochrome)
+            val mix = (0.45f + intensity * 0.55f).coerceIn(0f, 1f)
+            val fr = (r0 + (tr - r0) * mix).roundToInt().coerceIn(0, 255)
+            val fg = (g0 + (tg - g0) * mix).roundToInt().coerceIn(0, 255)
+            val fb = (b0 + (tb - b0) * mix).roundToInt().coerceIn(0, 255)
+            px[i] = (0xFF shl 24) or (fr shl 16) or (fg shl 8) or fb
+        }
+        bitmap.setPixels(px, 0, w, 0, 0, w, h)
     }
 
     private fun fastBoxBlurInPlace(bitmap: Bitmap, radius: Int, passes: Int) {
@@ -880,7 +1004,10 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                 assetId = layer.assetId,
                 frameIndex = normalizedFrame,
                 source = source,
-                intensity = layer.effectIntensity,
+                density = layer.asciiDensity,
+                style = layer.asciiStyle,
+                invert = layer.asciiInvert,
+                tintArgb = layer.asciiTintArgb,
             )
             if (layer.shadowEnabled) {
                 val shadowRect = RectF(baseRect).apply { offset(0f, minDim * 0.008f) }
@@ -896,7 +1023,8 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         }
 
         // 3. Bordered sticker silhouette (cached) or raw cutout
-        val borderPx = if (layer.borderEnabled) {
+        val borderStyle = layer.effectiveBorderStyle()
+        val borderPx = if (borderStyle != StickerBorderStyle.NONE) {
             (srcLong * layer.borderWidthRatio.coerceIn(0.008f, 0.10f)).roundToInt().coerceIn(3, 56)
         } else if (layer.effect == StickerEffectType.EDGE_FIT) {
             (srcLong * 0.014f).roundToInt().coerceIn(2, 16)
@@ -904,12 +1032,13 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             0
         }
 
-        val borderColor = if (layer.borderEnabled) {
+        val borderColor = if (borderStyle != StickerBorderStyle.NONE) {
             layer.borderColorArgb.toInt()
         } else {
             0xE6FFFFFF.toInt()
         }
 
+        val effectiveStyle = if (borderStyle != StickerBorderStyle.NONE) borderStyle else StickerBorderStyle.WHITE
         val stickerBitmap = if (borderPx > 0) {
             getOrCreateBorderedSticker(
                 assetId = layer.assetId,
@@ -917,6 +1046,7 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                 source = source,
                 borderPx = borderPx,
                 borderColor = borderColor,
+                borderStyle = effectiveStyle,
                 glossEdge = layer.effect == StickerEffectType.EDGE_FIT,
             )
         } else {
@@ -999,9 +1129,10 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         source: Bitmap,
         borderPx: Int,
         borderColor: Int,
+        borderStyle: StickerBorderStyle,
         glossEdge: Boolean,
     ): Bitmap {
-        val key = "border_${assetId}_${frameIndex}_${borderPx}_${borderColor}_${glossEdge}"
+        val key = "border_${assetId}_${frameIndex}_${borderPx}_${borderColor}_${borderStyle.ordinal}_${glossEdge}"
         effectBitmapCache.get(key)?.let { cached ->
             if (!cached.isRecycled) return cached
         }
@@ -1013,16 +1144,26 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         val c = Canvas(out)
 
         val alphaMask = source.extractAlpha()
+        val effectiveFillColor = when (borderStyle) {
+            StickerBorderStyle.PATCH_STITCH -> 0xFFF7F3E8.toInt()
+            StickerBorderStyle.TORN_PAPER -> 0xFFFAF8F2.toInt()
+            else -> borderColor
+        }
         val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            color = borderColor
+            color = effectiveFillColor
         }
 
-        // Radial multi-ring alpha stamp creates a crisp, uniform hand-cut vinyl sticker outline.
-        val outerSteps = 16
+        val outerSteps = if (borderStyle == StickerBorderStyle.TORN_PAPER) 24 else 16
         for (s in 0 until outerSteps) {
             val angle = (2.0 * PI * s) / outerSteps
-            val ox = (cos(angle) * borderPx).toFloat()
-            val oy = (sin(angle) * borderPx).toFloat()
+            val radiusJitter = if (borderStyle == StickerBorderStyle.TORN_PAPER) {
+                val h = deterministicHash(s * 97 + assetId.hashCode()) and 0xFF
+                borderPx * (0.76f + (h / 255f) * 0.48f)
+            } else {
+                borderPx.toFloat()
+            }
+            val ox = (cos(angle) * radiusJitter).toFloat()
+            val oy = (sin(angle) * radiusJitter).toFloat()
             c.drawBitmap(alphaMask, pad + ox, pad + oy, ringPaint)
         }
         if (borderPx > 6) {
@@ -1035,6 +1176,38 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             }
         }
         c.drawBitmap(alphaMask, pad.toFloat(), pad.toFloat(), ringPaint)
+
+        // Embroidered stitch dots around the patch rim for PATCH_STITCH
+        if (borderStyle == StickerBorderStyle.PATCH_STITCH) {
+            val stitchPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                color = 0x99354F3E.toInt()
+            }
+            val stitchR = (borderPx * 0.64f).coerceAtLeast(2f)
+            for (s in 0 until 12) {
+                if (s % 2 == 0) {
+                    val angle = (2.0 * PI * s) / 12.0
+                    c.drawBitmap(
+                        alphaMask,
+                        pad + (cos(angle) * stitchR).toFloat(),
+                        pad + (sin(angle) * stitchR).toFloat(),
+                        stitchPaint,
+                    )
+                }
+            }
+            val innerClean = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                color = effectiveFillColor
+            }
+            val innerR = (borderPx * 0.34f).coerceAtLeast(1f)
+            for (s in 0 until 8) {
+                val angle = (2.0 * PI * s) / 8.0
+                c.drawBitmap(
+                    alphaMask,
+                    pad + (cos(angle) * innerR).toFloat(),
+                    pad + (sin(angle) * innerR).toFloat(),
+                    innerClean,
+                )
+            }
+        }
         alphaMask.recycle()
 
         // Draw crisp original foreground centered on top of the border
@@ -1048,10 +1221,13 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         assetId: String,
         frameIndex: Int,
         source: Bitmap,
-        intensity: Float,
+        density: Float,
+        style: AsciiStyle,
+        invert: Boolean,
+        tintArgb: Long?,
     ): Bitmap {
-        val bucket = (intensity.coerceIn(0f, 1f) * 10f).roundToInt()
-        val key = "ascii_${assetId}_${frameIndex}_$bucket"
+        val bucket = (density.coerceIn(0f, 1f) * 10f).roundToInt()
+        val key = "ascii_${assetId}_${frameIndex}_${style.ordinal}_${bucket}_${invert}_${tintArgb ?: 0L}"
         effectBitmapCache.get(key)?.let { cached ->
             if (!cached.isRecycled) return cached
         }
@@ -1061,9 +1237,9 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             .roundToInt()
             .coerceIn(120, 720)
 
-        val cols = (40 - bucket * 2).coerceIn(18, 42)
+        val cols = (18 + bucket * 3).coerceIn(16, 48)
         val cellW = outW.toFloat() / cols.toFloat()
-        val cellH = cellW * 1.15f
+        val cellH = if (style == AsciiStyle.DOTS) cellW else cellW * 1.15f
         val rows = max(8, (outH / cellH).toInt())
 
         val sampled = Bitmap.createScaledBitmap(source, cols, rows, true)
@@ -1075,16 +1251,22 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         val c = Canvas(out)
 
         val cellBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xD4141A16.toInt()
+            color = if (invert) 0xDDF4F5F0.toInt() else 0xD4141A16.toInt()
         }
         val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textSize = cellH * 0.92f
+            textSize = cellH * 0.90f
             textAlign = Paint.Align.CENTER
         }
-        val ramp = ASCII_RAMP
+        val ramp = when (style) {
+            AsciiStyle.CLASSIC -> ASCII_RAMP_CLASSIC
+            AsciiStyle.STAR -> ASCII_RAMP_STAR
+            AsciiStyle.DIGITS -> ASCII_RAMP_DIGITS
+            AsciiStyle.DOTS -> ASCII_RAMP_CLASSIC
+        }
         val cellRect = RectF()
         val corner = cellW * 0.22f
+        val tintColor = tintArgb?.toInt()
 
         for (r in 0 until rows) {
             val rowOffset = r * cols
@@ -1097,21 +1279,36 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                 val red = (pixel ushr 16) and 0xFF
                 val green = (pixel ushr 8) and 0xFF
                 val blue = pixel and 0xFF
-                val lum = (0.299f * red + 0.587f * green + 0.114f * blue) / 255f
-                val charIdx = (lum * (ramp.length - 1)).roundToInt().coerceIn(0, ramp.lastIndex)
-                val ch = ramp[charIdx].toString()
+                var lum = (0.299f * red + 0.587f * green + 0.114f * blue) / 255f
+                if (invert) lum = 1f - lum
 
                 val left = col * cellW
                 cellRect.set(left, top, left + cellW + 0.5f, top + cellH + 0.5f)
                 cellBgPaint.alpha = ((a / 255f) * 212f).roundToInt().coerceIn(40, 224)
                 c.drawRoundRect(cellRect, corner, corner, cellBgPaint)
 
-                // Boost brightness slightly so characters pop cleanly over dark tile
-                val br = (red + 42).coerceAtMost(255)
-                val bg = (green + 42).coerceAtMost(255)
-                val bb = (blue + 42).coerceAtMost(255)
-                glyphPaint.color = Color.argb(a, br, bg, bb)
-                c.drawText(ch, left + cellW * 0.5f, top + cellH * 0.80f, glyphPaint)
+                val fgColor = if (tintColor != null) {
+                    val scale = 0.45f + lum * 0.55f
+                    Color.argb(
+                        a,
+                        (Color.red(tintColor) * scale).roundToInt().coerceIn(0, 255),
+                        (Color.green(tintColor) * scale).roundToInt().coerceIn(0, 255),
+                        (Color.blue(tintColor) * scale).roundToInt().coerceIn(0, 255),
+                    )
+                } else if (invert) {
+                    Color.argb(a, (red * 0.75f).roundToInt(), (green * 0.75f).roundToInt(), (blue * 0.75f).roundToInt())
+                } else {
+                    Color.argb(a, (red + 42).coerceAtMost(255), (green + 42).coerceAtMost(255), (blue + 42).coerceAtMost(255))
+                }
+                glyphPaint.color = fgColor
+
+                if (style == AsciiStyle.DOTS) {
+                    val dotR = (min(cellW, cellH) * (0.14f + lum * 0.34f)).coerceAtLeast(1.2f)
+                    c.drawCircle(left + cellW * 0.5f, top + cellH * 0.5f, dotR, glyphPaint)
+                } else {
+                    val charIdx = (lum * (ramp.length - 1)).roundToInt().coerceIn(0, ramp.lastIndex)
+                    c.drawText(ramp[charIdx].toString(), left + cellW * 0.5f, top + cellH * 0.80f, glyphPaint)
+                }
             }
         }
 
@@ -1673,6 +1870,99 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         minDim: Float,
         config: ExifWatermarkConfig,
     ) {
+        when (config.style) {
+            WatermarkStyle.BOTTOM_BAR -> drawBottomBarWatermark(canvas, width, height, minDim, config)
+            WatermarkStyle.FILM_STAMP -> drawFilmDateStampWatermark(canvas, width, height, minDim, config)
+            WatermarkStyle.FLOAT_TEXT -> drawFloatExifWatermark(canvas, width, height, minDim, config)
+        }
+    }
+
+    private fun drawBottomBarWatermark(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        minDim: Float,
+        config: ExifWatermarkConfig,
+    ) {
+        val barH = (minDim * 0.115f).coerceAtLeast(36f)
+        val barTop = height - barH
+        solidPaint.color = 0xFFFAFBF8.toInt()
+        canvas.drawRect(0f, barTop, width, height, solidPaint)
+        strokePaint.color = 0x181E2621
+        strokePaint.strokeWidth = (minDim * 0.002f).coerceAtLeast(1f)
+        canvas.drawLine(0f, barTop, width, barTop, strokePaint)
+
+        val padX = minDim * 0.042f
+        val leftPrimary = config.customCaption.trim().ifEmpty { config.locationTitle.trim().ifEmpty { "LEONPIN" } }
+        val leftSub = config.dateTime.trim()
+        val rightPrimary = config.focalLength.trim().ifEmpty { "24 MM" }
+        val rightSub = config.coordinates.trim()
+
+        val primaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF1C231E.toInt()
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textSize = minDim * 0.029f
+            textAlign = Paint.Align.LEFT
+        }
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF707B73.toInt()
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+            textSize = minDim * 0.019f
+            textAlign = Paint.Align.LEFT
+        }
+        val topLineY = barTop + barH * 0.46f
+        val botLineY = barTop + barH * 0.78f
+
+        canvas.drawText(leftPrimary, padX, topLineY, primaryPaint)
+        if (leftSub.isNotEmpty()) {
+            canvas.drawText(leftSub, padX, botLineY, subPaint)
+        }
+
+        primaryPaint.textAlign = Paint.Align.RIGHT
+        subPaint.textAlign = Paint.Align.RIGHT
+        canvas.drawText(rightPrimary, width - padX, topLineY, primaryPaint)
+        if (rightSub.isNotEmpty()) {
+            canvas.drawText(rightSub, width - padX, botLineY, subPaint)
+        }
+    }
+
+    private fun drawFilmDateStampWatermark(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        minDim: Float,
+        config: ExifWatermarkConfig,
+    ) {
+        val rawDate = config.dateTime.trim()
+        val stampText = config.customCaption.trim().ifEmpty {
+            val digits = Regex("\\d{2,4}").findAll(rawDate).map { it.value }.toList()
+            if (digits.size >= 3) {
+                val yr = digits[0].takeLast(2)
+                "'$yr ${digits[1]} ${digits[2]}"
+            } else {
+                "'26 12 26"
+            }
+        }
+        val padX = minDim * 0.055f
+        val padY = minDim * 0.058f
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFF6A2B.toInt()
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = minDim * 0.040f
+            textAlign = Paint.Align.RIGHT
+            letterSpacing = 0.14f
+            setShadowLayer(minDim * 0.016f, 0f, 0f, 0xCCFF4E1A.toInt())
+        }
+        canvas.drawText(stampText, width - padX, height - padY, glowPaint)
+    }
+
+    private fun drawFloatExifWatermark(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        minDim: Float,
+        config: ExifWatermarkConfig,
+    ) {
         val textColor = config.textColorArgb.toInt()
         val lum = (0.299f * Color.red(textColor) + 0.587f * Color.green(textColor) + 0.114f * Color.blue(textColor)) / 255f
         val isLightText = lum > 0.55f
@@ -1701,7 +1991,7 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             .filter { it.isNotEmpty() }
         val telemetryLine = telemetryParts.joinToString("  ·  ")
 
-        val titleText = config.locationTitle.trim().uppercase()
+        val titleText = config.customCaption.trim().ifEmpty { config.locationTitle.trim().uppercase() }
         val telemetryY = height - minDim * 0.030f
         val titleY = telemetryY - minDim * 0.044f
 
@@ -1735,6 +2025,8 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
     }
 
     companion object {
-        private const val ASCII_RAMP = " .:-=+*#%@"
+        private const val ASCII_RAMP_CLASSIC = " .:-=+*#%@"
+        private const val ASCII_RAMP_STAR = " .·+*✦★"
+        private const val ASCII_RAMP_DIGITS = " 17420698"
     }
 }

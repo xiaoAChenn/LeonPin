@@ -183,6 +183,7 @@ fun EditorScreen(
                 onUpdateSlotTransform = { slotId, px, py, zoom ->
                     state.updateSlotTransformLive(slotId, px, py, zoom)
                 },
+                onExtractInPlaceSubject = { slotId -> state.extractInPlaceSubjectFromSlot(slotId) },
                 onSelectLayer = { layerId -> state.selectLayer(layerId) },
                 onEditLayer = { layerId -> state.openLayerEditor(layerId) },
                 onRefineCutout = { layerId -> state.openCutoutRefiner(layerId) },

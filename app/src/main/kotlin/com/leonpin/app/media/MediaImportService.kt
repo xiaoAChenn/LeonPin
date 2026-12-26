@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import androidx.exifinterface.media.ExifInterface
+import com.leonpin.app.cutout.CropBounds
 import com.leonpin.app.cutout.OnnxCutoutEngine
 import com.leonpin.core.media.MotionPhotoExtractor
 import com.leonpin.core.model.MAX_DYNAMIC_DURATION_MS
@@ -24,6 +25,13 @@ import kotlin.math.max
 data class ImportedMedia(
     val asset: LoadedAsset,
     val hasMotionPhoto: Boolean = false,
+)
+
+data class ExtractedInPlaceSubject(
+    val asset: LoadedAsset,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val cropBounds: CropBounds,
 )
 
 class MediaImportService(
@@ -68,6 +76,51 @@ class MediaImportService(
         maxStaticDim = MAX_CUTOUT_STATIC_DIM,
         onProgress = onProgress,
     )
+
+    suspend fun extractInPlaceSubjectFromFrames(
+        framedBitmaps: List<Bitmap>,
+        onProgress: (Float) -> Unit = {},
+    ): ExtractedInPlaceSubject = withContext(Dispatchers.Default) {
+        require(framedBitmaps.isNotEmpty()) { "Slot has no framed bitmap." }
+        val assetId = generateAssetId()
+        if (framedBitmaps.size > 1) {
+            val bundle = cutoutEngine.cutoutFramesWithMasks(framedBitmaps) { done, total ->
+                onProgress(0.05f + 0.90f * (done.toFloat() / total.coerceAtLeast(1)))
+            }
+            val asset = assetStore.putDynamicCutoutWithRefineData(
+                assetId = assetId,
+                sourceFrames = bundle.sourceFrames,
+                autoMasks320 = bundle.autoMasks320,
+                croppedFrames = bundle.croppedFrames,
+                exif = null,
+            )
+            onProgress(1f)
+            ExtractedInPlaceSubject(
+                asset = asset,
+                sourceWidth = bundle.sourceFrames.first().width,
+                sourceHeight = bundle.sourceFrames.first().height,
+                cropBounds = bundle.cropBounds,
+            )
+        } else {
+            onProgress(0.15f)
+            val bundle = cutoutEngine.cutoutBitmapWithMask(framedBitmaps.first())
+            onProgress(0.85f)
+            val asset = assetStore.putStaticCutoutWithRefineData(
+                assetId = assetId,
+                source = bundle.source,
+                autoMask = bundle.autoMask,
+                croppedResult = bundle.croppedResult,
+                exif = null,
+            )
+            onProgress(1f)
+            ExtractedInPlaceSubject(
+                asset = asset,
+                sourceWidth = bundle.source.width,
+                sourceHeight = bundle.source.height,
+                cropBounds = bundle.cropBounds,
+            )
+        }
+    }
 
     suspend fun importPhotoCard(
         uri: Uri,

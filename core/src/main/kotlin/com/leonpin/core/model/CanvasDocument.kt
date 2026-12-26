@@ -85,6 +85,35 @@ data class SlotMedia(
     val frameCount: Int = 1,
 )
 
+enum class BackgroundPhotoFilter(val label: String) {
+    NONE("原图"),
+    BLUR("焦焦"),
+    FROSTED("磨砂"),
+    FLUTED_GLASS("长虹"),
+    BRUTAL_BW("粗野黑白"),
+    BRUTAL_PURPLE("粗野紫"),
+}
+
+enum class StickerBorderStyle(val label: String) {
+    NONE("无"),
+    WHITE("白边"),
+    PATCH_STITCH("布贴"),
+    TORN_PAPER("手撕纸"),
+}
+
+enum class AsciiStyle(val label: String) {
+    CLASSIC("经典"),
+    STAR("星点"),
+    DIGITS("数字"),
+    DOTS("波点"),
+}
+
+enum class WatermarkStyle(val label: String) {
+    BOTTOM_BAR("底栏"),
+    FILM_STAMP("光戳"),
+    FLOAT_TEXT("浮字"),
+}
+
 enum class StickerEffectType(val label: String) {
     NONE("关"),
     EDGE_FIT("贴边"),
@@ -149,15 +178,23 @@ data class CutoutStickerLayer(
     override val scale: Float = 0.48f,
     override val rotationDeg: Float = 0f,
     val borderEnabled: Boolean = true,
+    val borderStyle: StickerBorderStyle = StickerBorderStyle.WHITE,
     val borderWidthRatio: Float = 0.035f,
     val borderColorArgb: Long = 0xFFFFFFFF,
     val shadowEnabled: Boolean = true,
     val effect: StickerEffectType = StickerEffectType.NONE,
     val effectAngleDeg: Float = 0f,
     val effectIntensity: Float = 0.35f,
+    val asciiStyle: AsciiStyle = AsciiStyle.CLASSIC,
+    val asciiDensity: Float = 0.55f,
+    val asciiInvert: Boolean = false,
+    val asciiTintArgb: Long? = null,
     override val isDynamic: Boolean = false,
     val frameCount: Int = 1,
-) : LayerItem
+) : LayerItem {
+    fun effectiveBorderStyle(): StickerBorderStyle =
+        if (!borderEnabled) StickerBorderStyle.NONE else borderStyle
+}
 
 data class PhotoCardLayer(
     override val id: String,
@@ -199,10 +236,12 @@ data class TextLayer(
 
 data class ExifWatermarkConfig(
     val enabled: Boolean = false,
+    val style: WatermarkStyle = WatermarkStyle.FLOAT_TEXT,
     val coordinates: String = "39.91°N  116.39°E",
     val dateTime: String = "2026.12.25  16:50",
     val focalLength: String = "24 MM",
     val locationTitle: String = "BEIJING",
+    val customCaption: String = "",
     val textColorArgb: Long = 0xFFFDFDFB,
 )
 
@@ -218,7 +257,20 @@ data class CanvasDocument(
     val dynamicDurationMs: Long = MAX_DYNAMIC_DURATION_MS,
     val vignetteIntensity: Float = 0f,
     val backgroundBlurIntensity: Float = 0f,
+    val backgroundFilter: BackgroundPhotoFilter = BackgroundPhotoFilter.NONE,
+    val backgroundFilterIntensity: Float = 0.55f,
 ) {
+    fun effectiveBackgroundFilter(): BackgroundPhotoFilter = when {
+        backgroundFilter != BackgroundPhotoFilter.NONE -> backgroundFilter
+        backgroundBlurIntensity > 0.01f -> BackgroundPhotoFilter.BLUR
+        else -> BackgroundPhotoFilter.NONE
+    }
+
+    fun effectiveBackgroundFilterIntensity(): Float = when {
+        backgroundFilter != BackgroundPhotoFilter.NONE -> backgroundFilterIntensity.coerceIn(0f, 1f)
+        backgroundBlurIntensity > 0.01f -> backgroundBlurIntensity.coerceIn(0f, 1f)
+        else -> 0f
+    }
     fun swapSlotMedia(fromSlotId: String, toSlotId: String): CanvasDocument {
         if (fromSlotId == toSlotId) return this
         val fromMedia = slotMedia[fromSlotId]

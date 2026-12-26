@@ -55,10 +55,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leonpin.app.ui.EditorViewModel
 import com.leonpin.app.ui.theme.LeonPinColors
+import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
 import com.leonpin.core.model.SplitAxis
+import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.StickerEffectType
 import com.leonpin.core.model.TemplatePreset
 import com.leonpin.core.model.TextAlignMode
@@ -531,33 +533,38 @@ fun StickerSubEditor(
 
             when (activeTab) {
                 StickerEditorTab.BORDER -> {
+                    val curBorderStyle = layer.effectiveBorderStyle()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text("手账描边", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = LeonPinColors.Ink)
-                            Switch(
-                                checked = layer.borderEnabled,
-                                onCheckedChange = { checked ->
-                                    state.updateLayerLive(layer.id) {
-                                        (it as CutoutStickerLayer).copy(borderEnabled = checked)
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = LeonPinColors.Primary,
-                                ),
-                            )
+                            StickerBorderStyle.entries.forEach { bs ->
+                                PillOption(
+                                    label = bs.label,
+                                    selected = curBorderStyle == bs,
+                                    onClick = {
+                                        state.updateLayerLive(layer.id) {
+                                            (it as CutoutStickerLayer).copy(
+                                                borderEnabled = bs != StickerBorderStyle.NONE,
+                                                borderStyle = bs,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
                         }
 
+                        Spacer(modifier = Modifier.width(6.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text("投影", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = LeonPinColors.Ink)
                             Switch(
@@ -575,7 +582,7 @@ fun StickerSubEditor(
                         }
                     }
 
-                    if (layer.borderEnabled) {
+                    if (curBorderStyle != StickerBorderStyle.NONE) {
                         CompactSliderRow(
                             label = "描边宽度",
                             valueText = "${(layer.borderWidthRatio * 1000f).roundToInt()}",
@@ -587,18 +594,20 @@ fun StickerSubEditor(
                                 }
                             },
                         )
-                        ColorSwatchRow(
-                            colors = CURATED_BORDER_COLORS,
-                            selectedArgb = layer.borderColorArgb,
-                            allowNone = false,
-                            onSelect = { argb ->
-                                if (argb != null) {
-                                    state.updateLayerLive(layer.id) {
-                                        (it as CutoutStickerLayer).copy(borderColorArgb = argb)
+                        if (curBorderStyle == StickerBorderStyle.WHITE) {
+                            ColorSwatchRow(
+                                colors = CURATED_BORDER_COLORS,
+                                selectedArgb = layer.borderColorArgb,
+                                allowNone = false,
+                                onSelect = { argb ->
+                                    if (argb != null) {
+                                        state.updateLayerLive(layer.id) {
+                                            (it as CutoutStickerLayer).copy(borderColorArgb = argb)
+                                        }
                                     }
-                                }
-                            },
-                        )
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -622,7 +631,64 @@ fun StickerSubEditor(
                         }
                     }
 
-                    if (layer.effect != StickerEffectType.NONE) {
+                    if (layer.effect == StickerEffectType.ASCII) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                AsciiStyle.entries.forEach { st ->
+                                    PillOption(
+                                        label = st.label,
+                                        selected = layer.asciiStyle == st,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) {
+                                                (it as CutoutStickerLayer).copy(asciiStyle = st)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            PillOption(
+                                label = "反相",
+                                selected = layer.asciiInvert,
+                                onClick = {
+                                    state.updateLayerLive(layer.id) {
+                                        val cur = it as CutoutStickerLayer
+                                        cur.copy(asciiInvert = !cur.asciiInvert)
+                                    }
+                                },
+                            )
+                        }
+                        CompactSliderRow(
+                            label = "字符密度",
+                            valueText = "${(layer.asciiDensity * 100f).roundToInt()}%",
+                            value = layer.asciiDensity,
+                            valueRange = 0.1f..1.0f,
+                            onValueChange = { v ->
+                                state.updateLayerLive(layer.id) {
+                                    (it as CutoutStickerLayer).copy(asciiDensity = v)
+                                }
+                            },
+                        )
+                        ColorSwatchRow(
+                            colors = CURATED_BORDER_COLORS,
+                            selectedArgb = layer.asciiTintArgb,
+                            allowNone = true,
+                            onSelect = { argb ->
+                                state.updateLayerLive(layer.id) {
+                                    (it as CutoutStickerLayer).copy(asciiTintArgb = argb)
+                                }
+                            },
+                        )
+                    } else if (layer.effect != StickerEffectType.NONE) {
                         CompactSliderRow(
                             label = "特效强度",
                             valueText = "${(layer.effectIntensity * 100f).roundToInt()}%",

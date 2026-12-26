@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -103,6 +104,7 @@ fun CanvasStage(
     onClearSlot: (String) -> Unit,
     onSwapSlots: (String, String) -> Unit,
     onUpdateSlotTransform: (String, Float, Float, Float) -> Unit,
+    onExtractInPlaceSubject: (String?) -> Unit,
     onSelectLayer: (String) -> Unit,
     onEditLayer: (String) -> Unit,
     onRefineCutout: (String) -> Unit,
@@ -563,6 +565,43 @@ fun CanvasStage(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                        }
+                    }
+                }
+
+                // 5c. Pinple-style 1-tap bottom-right "抠主体" pill when canvas has at least one filled photo
+                if (!isGridAdjustMode && slotDrag == null && selectedLayerId == null && doc.slotMedia.isNotEmpty()) {
+                    val targetSlotId = selectedSlotId?.takeIf { doc.slotMedia.containsKey(it) }
+                        ?: resolvedGrid.slots.firstOrNull { doc.slotMedia.containsKey(it.slotId) }?.slotId
+                    if (targetSlotId != null) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                                .clickable { onExtractInPlaceSubject(targetSlotId) },
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xD91E2621),
+                            shadowElevation = 4.dp,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = "原位抠主体",
+                                    tint = Color(0xFFC5E5CF),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "抠主体",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }

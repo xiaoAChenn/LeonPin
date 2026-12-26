@@ -77,6 +77,7 @@ import com.leonpin.app.ui.PendingImportTarget
 import com.leonpin.app.ui.StyleSubTab
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.LayerItem
@@ -87,6 +88,7 @@ import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
 import com.leonpin.core.model.TemplatePreset
 import com.leonpin.core.model.TextLayer
+import com.leonpin.core.model.WatermarkStyle
 
 @Composable
 fun BottomDock(
@@ -303,8 +305,15 @@ private fun CollageTabContent(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = LeonPinColors.InkSecondary,
+                    maxLines = 1,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                ) {
                     LayerInlineAction(
                         icon = Icons.Rounded.ArrowDownward,
                         label = "下移",
@@ -520,23 +529,81 @@ private fun StyleTabContent(state: EditorViewModel) {
         }
 
         StyleSubTab.LIGHTING -> {
+            val activeFilter = doc.effectiveBackgroundFilter()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BackgroundPhotoFilter.entries.forEach { filter ->
+                        val selected = activeFilter == filter
+                        Surface(
+                            modifier = Modifier.clickable { state.setBackgroundFilter(filter) },
+                            shape = RoundedCornerShape(50),
+                            color = if (selected) LeonPinColors.Primary else LeonPinColors.SurfacePure,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+                            ),
+                        ) {
+                            Text(
+                                text = filter.label,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) Color.White else LeonPinColors.Ink,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                if (activeFilter != BackgroundPhotoFilter.NONE) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("滤镜强度", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
+                        Slider(
+                            value = doc.effectiveBackgroundFilterIntensity(),
+                            onValueChange = { state.setBackgroundFilterIntensityLive(it) },
+                            onValueChangeFinished = { state.commitLightingChanges() },
+                            valueRange = 0.05f..1f,
+                            modifier = Modifier.weight(1f).height(26.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = LeonPinColors.Primary,
+                                activeTrackColor = LeonPinColors.Primary,
+                                inactiveTrackColor = LeonPinColors.Border,
+                            ),
+                        )
+                        Text(
+                            text = "${(doc.effectiveBackgroundFilterIntensity() * 100f).roundToInt()}%",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = LeonPinColors.Ink,
+                            modifier = Modifier.width(36.dp),
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("暗角", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
+                    Text("四周暗角", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
                     Slider(
                         value = doc.vignetteIntensity,
                         onValueChange = { state.setVignetteIntensityLive(it) },
                         onValueChangeFinished = { state.commitLightingChanges() },
                         valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f).height(28.dp),
+                        modifier = Modifier.weight(1f).height(26.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = LeonPinColors.Primary,
                             activeTrackColor = LeonPinColors.Primary,
@@ -552,33 +619,7 @@ private fun StyleTabContent(state: EditorViewModel) {
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("背景虚化", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
-                    Slider(
-                        value = doc.backgroundBlurIntensity,
-                        onValueChange = { state.setBackgroundBlurIntensityLive(it) },
-                        onValueChangeFinished = { state.commitLightingChanges() },
-                        valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f).height(28.dp),
-                        colors = SliderDefaults.colors(
-                            thumbColor = LeonPinColors.Primary,
-                            activeTrackColor = LeonPinColors.Primary,
-                            inactiveTrackColor = LeonPinColors.Border,
-                        ),
-                    )
-                    Text(
-                        text = "${(doc.backgroundBlurIntensity * 100f).roundToInt()}%",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = LeonPinColors.Ink,
-                        modifier = Modifier.width(36.dp),
-                    )
-                }
-
-                if (doc.vignetteIntensity > 0f || doc.backgroundBlurIntensity > 0f) {
+                if (doc.vignetteIntensity > 0f || activeFilter != BackgroundPhotoFilter.NONE) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -737,14 +778,57 @@ private fun StyleTabContent(state: EditorViewModel) {
                 }
 
                 if (wm.enabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        WatermarkStyle.entries.forEach { ws ->
+                            val selected = wm.style == ws
+                            Surface(
+                                modifier = Modifier.clickable {
+                                    state.updateExifWatermark { it.copy(style = ws) }
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = if (selected) LeonPinColors.Primary else LeonPinColors.SurfacePure,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+                                ),
+                            ) {
+                                Text(
+                                    text = ws.label,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) Color.White else LeonPinColors.Ink,
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
-                        value = wm.locationTitle,
+                        value = wm.customCaption.ifEmpty { wm.locationTitle },
                         onValueChange = { value ->
-                            state.updateExifWatermark { it.copy(locationTitle = value.take(28)) }
+                            state.updateExifWatermark {
+                                it.copy(
+                                    locationTitle = value.take(28),
+                                    customCaption = value.take(28),
+                                )
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        label = { Text("城市 / 地点标题", fontSize = 11.sp) },
+                        label = {
+                            Text(
+                                text = when (wm.style) {
+                                    WatermarkStyle.BOTTOM_BAR -> "底栏主标题 / 自定义文案"
+                                    WatermarkStyle.FILM_STAMP -> "光戳日期 / 自定义文字"
+                                    WatermarkStyle.FLOAT_TEXT -> "城市 / 地点标题"
+                                },
+                                fontSize = 11.sp,
+                            )
+                        },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = LeonPinColors.Primary,
                             unfocusedBorderColor = LeonPinColors.Border,
@@ -1038,6 +1122,7 @@ private fun LayerInlineAction(
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = activeTint,
+            maxLines = 1,
         )
     }
 }

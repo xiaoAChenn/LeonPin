@@ -1,5 +1,9 @@
 package com.leonpin.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -18,6 +22,7 @@ import com.leonpin.app.media.MediaImportService
 import com.leonpin.core.cutout.TemporalMaskStabilizer
 import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
@@ -30,6 +35,7 @@ import com.leonpin.core.model.PhotoCardStyle
 import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.SlotMedia
 import com.leonpin.core.model.SplitAxis
+import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
 import com.leonpin.core.model.TemplatePreset
 import com.leonpin.core.model.TextLayer
@@ -707,7 +713,46 @@ class EditorViewModel(
     }
 
     fun setBackgroundBlurIntensityLive(value: Float) {
-        previewDoc(doc.copy(backgroundBlurIntensity = value.coerceIn(0f, 1f)))
+        val clamped = value.coerceIn(0f, 1f)
+        val nextFilter = if (clamped > 0.01f && doc.backgroundFilter == BackgroundPhotoFilter.NONE) {
+            BackgroundPhotoFilter.BLUR
+        } else {
+            doc.backgroundFilter
+        }
+        previewDoc(
+            doc.copy(
+                backgroundBlurIntensity = clamped,
+                backgroundFilter = nextFilter,
+                backgroundFilterIntensity = clamped,
+            ),
+        )
+    }
+
+    fun setBackgroundFilter(filter: BackgroundPhotoFilter) {
+        val nextIntensity = if (filter == BackgroundPhotoFilter.NONE) {
+            0f
+        } else if (doc.backgroundFilterIntensity <= 0.05f) {
+            0.55f
+        } else {
+            doc.backgroundFilterIntensity
+        }
+        commitDoc(
+            doc.copy(
+                backgroundFilter = filter,
+                backgroundFilterIntensity = nextIntensity,
+                backgroundBlurIntensity = if (filter == BackgroundPhotoFilter.BLUR) nextIntensity else 0f,
+            ),
+        )
+    }
+
+    fun setBackgroundFilterIntensityLive(value: Float) {
+        val clamped = value.coerceIn(0f, 1f)
+        previewDoc(
+            doc.copy(
+                backgroundFilterIntensity = clamped,
+                backgroundBlurIntensity = if (doc.backgroundFilter == BackgroundPhotoFilter.BLUR) clamped else 0f,
+            ),
+        )
     }
 
     fun commitLightingChanges() {
@@ -718,8 +763,127 @@ class EditorViewModel(
     }
 
     fun resetLighting() {
-        if (doc.vignetteIntensity == 0f && doc.backgroundBlurIntensity == 0f) return
-        commitDoc(doc.copy(vignetteIntensity = 0f, backgroundBlurIntensity = 0f))
+        if (doc.vignetteIntensity == 0f &&
+            doc.backgroundBlurIntensity == 0f &&
+            doc.backgroundFilter == BackgroundPhotoFilter.NONE
+        ) return
+        commitDoc(
+            doc.copy(
+                vignetteIntensity = 0f,
+                backgroundBlurIntensity = 0f,
+                backgroundFilter = BackgroundPhotoFilter.NONE,
+                backgroundFilterIntensity = 0.55f,
+            ),
+        )
+    }
+
+    fun extractInPlaceSubjectFromSlot(slotId: String? = null) {
+        if (busyMessage != null) return
+        val resolvedSlots = SplitTreeLayout.resolve(doc.splitRoot).slots
+        val targetSlot = (slotId ?: selectedSlotId)?.let { id ->
+            resolvedSlots.firstOrNull { it.slotId == id && doc.slotMedia.containsKey(id) }
+        } ?: resolvedSlots.firstOrNull { doc.slotMedia.containsKey(it.slotId) }
+        if (targetSlot == null) {
+            showToast("请先在画布中放入照片")
+            return
+        }
+        val media = doc.slotMedia[targetSlot.slotId] ?: return
+        val allowDynamic = media.isDynamic && media.frameCount > 1 && doc.canAddDynamicMedia()
+        val frameCount = if (allowDynamic) media.frameCount else 1
+
+        scope.launch {
+            busyMessage = if (allowDynamic) "正在原位抠取动态主体..." else "正在原位抠取主体..."
+            busyProgress = 0.05f
+            try {
+                val canvasAspect = doc.aspect.ratioWidth / doc.aspect.ratioHeight
+                val slotPixelAspect = (targetSlot.rect.width * canvasAspect) /
+                    targetSlot.rect.height.coerceAtLeast(0.01f)
+                val maxDim = if (allowDynamic) 720 else 1080
+                val frameW: Int
+                val frameH: Int
+                if (slotPixelAspect >= 1f) {
+                    frameW = maxDim
+                    frameH = (maxDim / slotPixelAspect).roundToInt().coerceAtLeast(64)
+                } else {
+                    frameH = maxDim
+                    frameW = (maxDim * slotPixelAspect).roundToInt().coerceAtLeast(64)
+                }
+
+                val extracted = withContext(Dispatchers.Default) {
+                    val framedList = ArrayList<Bitmap>(frameCount)
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    for (i in 0 until frameCount) {
+                        val src = assetStore.getFrameBitmap(media.assetId, i) ?: continue
+                        val out = Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(out)
+                        val bw = src.width.toFloat().coerceAtLeast(1f)
+                        val bh = src.height.toFloat().coerceAtLeast(1f)
+                        val clampedZoom = media.zoom.coerceIn(0.6f, 5f)
+                        val scale = maxOf(frameW / bw, frameH / bh) * clampedZoom
+                        val ox = frameW * 0.5f - (bw * scale) * 0.5f + media.panX * frameW
+                        val oy = frameH * 0.5f - (bh * scale) * 0.5f + media.panY * frameH
+                        val matrix = Matrix().apply {
+                            postScale(scale, scale)
+                            postTranslate(ox, oy)
+                        }
+                        c.drawBitmap(src, matrix, paint)
+                        framedList.add(out)
+                    }
+                    if (framedList.isEmpty()) throw IllegalStateException("无法读取槽位画面")
+                    mediaImportService.extractInPlaceSubjectFromFrames(framedList) { p ->
+                        scope.launch(Dispatchers.Main) {
+                            busyProgress = 0.10f + p * 0.88f
+                            busyMessage = if (allowDynamic) {
+                                "正在原位抠取动态主体 ${(p * 100f).roundToInt()}%"
+                            } else {
+                                "正在原位抠取主体 ${(p * 100f).roundToInt()}%"
+                            }
+                        }
+                    }
+                }
+
+                val bounds = extracted.cropBounds
+                val sw = extracted.sourceWidth.toFloat().coerceAtLeast(1f)
+                val sh = extracted.sourceHeight.toFloat().coerceAtLeast(1f)
+                val nr = targetSlot.rect
+                val centerX = nr.left + ((bounds.left + bounds.right) * 0.5f / sw) * nr.width
+                val centerY = nr.top + ((bounds.top + bounds.bottom) * 0.5f / sh) * nr.height
+                val canvasUnitW = if (canvasAspect >= 1f) canvasAspect else 1f
+                val canvasUnitH = if (canvasAspect >= 1f) 1f else 1f / canvasAspect
+                val drawW = (bounds.width / sw) * nr.width * canvasUnitW
+                val drawH = (bounds.height / sh) * nr.height * canvasUnitH
+                val alignedScale = maxOf(drawW, drawH).coerceIn(0.15f, 2.6f)
+
+                val asset = extracted.asset
+                assetVersion += 1
+                val sticker = CutoutStickerLayer(
+                    id = "sticker_${UUID.randomUUID().toString().take(8)}",
+                    assetId = asset.id,
+                    label = if (asset.isDynamic) "原位动态主体" else "原位主体",
+                    x = centerX.coerceIn(0.04f, 0.96f),
+                    y = centerY.coerceIn(0.04f, 0.96f),
+                    scale = alignedScale,
+                    borderEnabled = false,
+                    borderStyle = StickerBorderStyle.NONE,
+                    shadowEnabled = false,
+                    isDynamic = asset.isDynamic,
+                    frameCount = asset.frameCount,
+                )
+                commitDoc(doc.copy(layers = doc.layers + sticker))
+                selectedLayerId = sticker.id
+                selectedSlotId = null
+                if (asset.isDynamic) {
+                    isPlayingAnimation = true
+                    currentFrame = 0
+                }
+                showToast("已原位抠出主体，可直接搭配背景滤镜或文字遮挡")
+            } catch (t: Throwable) {
+                showToast("原位抠主体失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
+        }
     }
 
     fun updateExifWatermark(transform: (ExifWatermarkConfig) -> ExifWatermarkConfig) {
