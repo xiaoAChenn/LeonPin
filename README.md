@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="docs/screenshots/banner.png" alt="LeonPin · 来拼 — Offline Android Collage & ONNX Auto-Cutout" width="100%" />
-</p>
-
 <h1 align="center">来拼 · LeonPin</h1>
 
 <p align="center">
   <strong>100% 本地离线、零联网权限的安卓快速拼图与主体抠图应用</strong><br />
-  <em>An open-source, 100% offline Android photo &amp; live collage + ONNX auto-cutout app (inspired by iOS's Pinple).</em>
+  <em>An open-source, 100% offline Android photo &amp; live collage + on-device ONNX cutout app.</em>
 </p>
 
 <p align="center">
@@ -20,14 +16,22 @@
 
 ---
 
-## 实机效果 / Screenshots
+## 实拍成品展示 / Real Exports
+
+以下均为 **LeonPin 安卓真机直接导出** 的实际成品，全程离线完成，无任何后期修饰：
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/01_home.png" width="210" alt="Launch Editor" /><br /><sub>极简奶白鼠尾草画布</sub></td>
-    <td align="center"><img src="docs/screenshots/02_cutout.png" width="210" alt="Offline ONNX Cutout" /><br /><sub>离线 ONNX 抠图 + 手账白边</sub></td>
-    <td align="center"><img src="docs/screenshots/03_grid_text.png" width="210" alt="Grid Adjust & Subject Occlusion" /><br /><sub>自由拖拽网格 + 人物遮挡文字</sub></td>
-    <td align="center"><img src="docs/screenshots/04_seams_watermark.png" width="210" alt="Binder Seams & EXIF Watermark" /><br /><sub>活页金属环 + EXIF 相机水印</sub></td>
+    <td align="center" width="33%"><img src="docs/showcase/01_cutout_walnuts.jpg" width="260" alt="4-grid walnut collection with dual foreground cutouts" /><br /><sub>四格无缝拼图 + 双主体离线抠图与柔光残影</sub></td>
+    <td align="center" width="33%"><img src="docs/showcase/02_cutout_cinema.jpg" width="260" alt="9-grid cinema collage with center hero cutout" /><br /><sub>九格观影记录 + 中心人物抠图破框叠层</sub></td>
+    <td align="center" width="33%"><img src="docs/showcase/03_cutout_coast.jpg" width="260" alt="4-grid coastal travel collage with portrait cutout" /><br /><sub>四格海边旅行 + 跨格人像主体抠图</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/showcase/04_grid_tianjin.jpg" width="320" alt="9-grid Tianjin city walk collage" /><br /><sub>九格城市漫游无缝拼图（本地相册批量选图）</sub></td>
+    <td align="center" width="50%"><img src="docs/showcase/05_grid_daily.jpg" width="320" alt="9-grid daily lifestyle collage" /><br /><sub>九格日常碎片快速排版导出</sub></td>
   </tr>
 </table>
 
@@ -36,7 +40,7 @@
 ## 快速安装 / Download
 
 前往 [**Releases 页面**](https://github.com/xiaoAChenn/LeonPin/releases/latest) 直接下载安装：
-- **绝大多数现代安卓手机**：下载 `LeonPin-v*-arm64-v8a.apk`（体积更小，推荐）
+- **绝大多数现代安卓手机**：下载 `LeonPin-v*-arm64-v8a.apk`（约 38 MB，推荐）
 - **模拟器或其他架构设备**：下载 `LeonPin-v*-universal.apk`
 
 > 安装包已内置开源离线抠图模型 `u2netp.onnx`，**无需 Google Play 服务、无需联网、无广告无订阅**。
@@ -45,21 +49,21 @@
 
 ## 核心特性 / Features
 
-- **多套拼图模板与自由网格调整**：内置 9 套模板（单图、四格、上下、左右、三格、五格、宽幅、胶片、九格），底层基于 BSP 递归切分树；进入「网格调整」可直接拖拽画布分割线实时调整比例，并支持横切、竖切与删格。
-- **纯离线通用主体抠图（On-Device ONNX）**：内置开源 `u2netp.onnx` + ONNX Runtime Android，自动识别人物、宠物与物体，全流程端侧推理，不上传任何图片。
-- **动态照片（Motion Photo）与短视频实况拼图**：自动解析安卓动态照片内嵌 MP4 与短视频，背景格与前景抠图贴纸均支持动态（上限 3 秒、12fps 逐帧离线抠像、最多同时 3 个动态层）。
-- **手账质感与图层遮挡**：
-  - 抠图贴纸支持手账白色描边、柔和投影，以及贴边、柔光残影、光丝、ASCII 点阵特效；
-  - 统一 Z 轴图层队列，支持上移/下移调整层级，轻松做出「人物遮挡文字」效果；
-  - 7 种接缝（无、细白、宽边、细黑、黑边、程序化活页金属环、手撕纸边）与 6 种纸质背景（纯白、米白纸、方格纸、点阵纸、鼠尾草、墨黑），支持 `3:4`、`1:1`、`9:16`、`4:3` 比例；
-  - 文字图层支持 5 种风格、背景高亮条、直线/环形路径排版及 7 种循环动效（呼吸、轻摆、浮光、微抖、水光、残影、环绕）；
-  - 支持单图多原片叠拼、`Now Playing` 播放器浮窗卡片，以及自动读取照片参数的底部 EXIF 水印栏。
+- **直连本地相册批量选图 & 系统分享直达**：内置全相册网格选择器，支持相册切换与 `1~9` 序号批量多选，也支持从系统相册通过分享菜单直接多图发送到 LeonPin 自动匹配模板。
+- **纯离线通用主体抠图 + 静/动态手绘精修**：内置开源 `u2netp.onnx` + ONNX Runtime Android，自动识别人物、宠物与物体；静态与动态抠图均支持缩放画笔擦除/恢复精修，动态抠图内置 3 帧时序防抖与首/中/尾关键帧增量传播。
+- **多套拼图模板与直观网格手势**：内置 9 套模板（单图、四格、上下、左右、三格、五格、宽幅、胶片、九格），底层基于 BSP 递归切分树；支持单指拖拽换位/上拖删除、双指槽内缩放移动，以及自由拖拽分割线比例。
+- **动态照片（Motion Photo）与短视频实况拼图**：自动解析安卓动态照片内嵌 MP4 与短视频，背景格与前景抠图贴纸均支持动态（上限 3 秒、12fps、最多同时 3 个动态层）。
+- **手账质感、照片卡片与氛围光效**：
+  - 抠图贴纸支持手账白边、投影，以及贴边、柔光残影、光丝、ASCII 点阵特效；
+  - 5 种照片浮层画框（极简、窄边框、拍立得、35mm 胶片、`Now Playing` 播放器）；
+  - 7 种接缝（含程序化活页金属环、手撕纸边）、6 种纸质背景，以及全局背景虚化与四周暗角调节；
+  - 文字图层支持 5 种风格、直线/环形排版及 7 种循环动效，支持自动读取照片参数的 EXIF 水印栏。
 - **高清多格式导出**：静态支持高清 JPG（长边 2160px，96% 画质）与无损 PNG；动态支持 720p H.264 MP4 与 480p 无限循环 GIF（纯 Kotlin GIF89a 编码），直存系统相册 `Pictures/LeonPin` 与 `Movies/LeonPin`。
 
 ## 隐私与权限 / Privacy
 
-- **Zero `INTERNET` Permission**：`AndroidManifest.xml` 未声明任何网络权限，断网/飞行模式下全功能照常使用。
-- 仅使用系统 `PhotoPicker` 选图与 `MediaStore` 写入相册（Android 10+ 无需存储权限，Android 8–9 仅申请 `WRITE_EXTERNAL_STORAGE`）。
+- **Zero `INTERNET` Permission**：`AndroidManifest.xml` 未声明任何网络权限，断网/飞行模式下全功能照常使用，不上传任何图片。
+- 仅申请本地只读媒体权限用于应用内批量选图，以及通过 `MediaStore` 将成品写入系统相册（拒绝权限时仍可降级使用系统 `PhotoPicker`）。
 
 ## 项目结构 / Architecture
 
@@ -68,17 +72,18 @@ LeonPin/
 ├── core/                         # 纯 Kotlin JVM 核心模块（零 Android 依赖，可独立单测）
 │   └── src/main/kotlin/com/leonpin/core/
 │       ├── model/                # CanvasDocument 不可变状态与 UndoStack
-│       ├── layout/               # SplitTreeLayout（BSP 自由网格树与 9 套预设）
+│       ├── layout/               # SplitTreeLayout（BSP 网格树）与 BatchSlotPlanner
+│       ├── cutout/               # TemporalMaskStabilizer（动态时序防抖与关键帧传播）
 │       ├── media/                # MotionPhotoExtractor（安卓动态照片内嵌 MP4 解析）
 │       ├── text/                 # TextAnimationEvaluator（7 种循环文字动效）
 │       └── export/               # GifEncoder（纯 Kotlin GIF89a + LZW 编码器）
 ├── app/                          # Android Jetpack Compose 应用模块（minSdk 26 / targetSdk 35）
 │   └── src/main/kotlin/com/leonpin/app/
 │       ├── cutout/               # OnnxCutoutEngine（u2netp.onnx 单帧与逐帧抠像）
-│       ├── media/                # MediaImportService 与防 OOM 磁盘+LRU AssetStore
+│       ├── media/                # LocalGalleryRepository、MediaImportService 与 AssetStore
 │       ├── render/               # CanvasCompositor（预览与导出统一所见即所得管线）
 │       ├── export/               # MediaExporter（JPG / PNG / MediaCodec MP4 / GIF）
-│       └── ui/                   # 奶白鼠尾草主题、手势画布、网格调整与双 Tab 面板
+│       └── ui/                   # 手势画布、本地批量相册、静/动态主体精修与编辑器面板
 └── .github/workflows/
     └── build-apk.yml             # 云端自动校验下载模型、跑单测并输出分架构 APK
 ```
