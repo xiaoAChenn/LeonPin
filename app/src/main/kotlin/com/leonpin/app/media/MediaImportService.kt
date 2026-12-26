@@ -104,17 +104,30 @@ class MediaImportService(
                     onProgress(0.05f + frac * (end - 0.05f))
                 }
                 if (frames.isNotEmpty()) {
-                    val finalFrames = if (runCutout) {
-                        cutoutEngine.cutoutFrames(frames) { done, total ->
+                    val asset = if (runCutout && frames.size > 1) {
+                        val bundle = cutoutEngine.cutoutFramesWithMasks(frames) { done, total ->
                             onProgress(0.35f + 0.60f * (done.toFloat() / total.coerceAtLeast(1)))
                         }
+                        assetStore.putDynamicCutoutWithRefineData(
+                            assetId = assetId,
+                            sourceFrames = bundle.sourceFrames,
+                            autoMasks320 = bundle.autoMasks320,
+                            croppedFrames = bundle.croppedFrames,
+                            exif = null,
+                        )
+                    } else if (runCutout) {
+                        val bundle = cutoutEngine.cutoutBitmapWithMask(frames.first())
+                        assetStore.putStaticCutoutWithRefineData(
+                            assetId = assetId,
+                            source = bundle.source,
+                            autoMask = bundle.autoMask,
+                            croppedResult = bundle.croppedResult,
+                            exif = null,
+                        )
+                    } else if (frames.size > 1) {
+                        assetStore.putDynamicFrames(assetId, frames, isCutout = false, exif = null)
                     } else {
-                        frames
-                    }
-                    val asset = if (finalFrames.size > 1) {
-                        assetStore.putDynamicFrames(assetId, finalFrames, isCutout = runCutout, exif = null)
-                    } else {
-                        assetStore.putStaticBitmap(assetId, finalFrames.first(), isCutout = runCutout, exif = null)
+                        assetStore.putStaticBitmap(assetId, frames.first(), isCutout = false, exif = null)
                     }
                     onProgress(1f)
                     return@withContext ImportedMedia(asset = asset, hasMotionPhoto = false)
@@ -147,19 +160,25 @@ class MediaImportService(
                 onProgress(0.08f + frac * (end - 0.08f))
             }
             if (frames.size > 1) {
-                val finalFrames = if (runCutout) {
-                    cutoutEngine.cutoutFrames(frames) { done, total ->
+                val asset = if (runCutout) {
+                    val bundle = cutoutEngine.cutoutFramesWithMasks(frames) { done, total ->
                         onProgress(0.35f + 0.60f * (done.toFloat() / total.coerceAtLeast(1)))
                     }
+                    assetStore.putDynamicCutoutWithRefineData(
+                        assetId = assetId,
+                        sourceFrames = bundle.sourceFrames,
+                        autoMasks320 = bundle.autoMasks320,
+                        croppedFrames = bundle.croppedFrames,
+                        exif = exifData.info,
+                    )
                 } else {
-                    frames
+                    assetStore.putDynamicFrames(
+                        assetId = assetId,
+                        frames = frames,
+                        isCutout = false,
+                        exif = exifData.info,
+                    )
                 }
-                val asset = assetStore.putDynamicFrames(
-                    assetId = assetId,
-                    frames = finalFrames,
-                    isCutout = runCutout,
-                    exif = exifData.info,
-                )
                 onProgress(1f)
                 return@withContext ImportedMedia(asset = asset, hasMotionPhoto = true)
             }

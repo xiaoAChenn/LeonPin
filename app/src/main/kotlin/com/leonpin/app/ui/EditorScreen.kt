@@ -46,6 +46,7 @@ import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.app.ui.components.BottomDock
 import com.leonpin.app.ui.components.BusyOverlay
 import com.leonpin.app.ui.components.CanvasStage
+import com.leonpin.app.ui.components.DynamicSubjectRefineScreen
 import com.leonpin.app.ui.components.ExportSheetDialog
 import com.leonpin.app.ui.components.GridAdjustSubEditor
 import com.leonpin.app.ui.components.InfoDialog
@@ -265,10 +266,21 @@ fun EditorScreen(
                 )
             }
             SubEditorMode.REFINE_CUTOUT -> {
-                val refine = state.pendingRefineData
-                if (refine != null) {
+                val dynRefine = state.pendingDynamicRefineData
+                val staticRefine = state.pendingRefineData
+                if (dynRefine != null) {
+                    DynamicSubjectRefineScreen(
+                        refineData = dynRefine,
+                        onCancel = { state.dismissCutoutRefiner() },
+                        onComplete = { keyframeDeltas ->
+                            state.commitDynamicRefinedCutout(keyframeDeltas) {
+                                compositor.invalidateAssetCache()
+                            }
+                        },
+                    )
+                } else if (staticRefine != null) {
                     SubjectRefineScreen(
-                        refineData = refine,
+                        refineData = staticRefine,
                         onCancel = { state.dismissCutoutRefiner() },
                         onComplete = { editedMask ->
                             state.commitRefinedCutout(editedMask) {

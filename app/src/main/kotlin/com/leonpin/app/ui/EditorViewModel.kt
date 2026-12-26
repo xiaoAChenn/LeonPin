@@ -11,9 +11,11 @@ import com.leonpin.app.export.ExportResult
 import com.leonpin.app.export.MediaExporter
 import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.CutoutRefineData
+import com.leonpin.app.media.DynamicCutoutRefineData
 import com.leonpin.app.media.ExifInfo
 import com.leonpin.app.media.LoadedAsset
 import com.leonpin.app.media.MediaImportService
+import com.leonpin.core.cutout.TemporalMaskStabilizer
 import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
 import com.leonpin.core.model.CanvasAspect
@@ -144,6 +146,9 @@ class EditorViewModel(
         private set
 
     var pendingRefineData by mutableStateOf<CutoutRefineData?>(null)
+        private set
+
+    var pendingDynamicRefineData by mutableStateOf<DynamicCutoutRefineData?>(null)
         private set
 
     var pendingRefineLayerId by mutableStateOf<String?>(null)
@@ -397,35 +402,111 @@ class EditorViewModel(
 
     fun openCutoutRefiner(layerId: String) {
         val target = doc.layers.firstOrNull { it.id == layerId } as? CutoutStickerLayer ?: return
-        if (target.isDynamic) {
-            showToast("动态多帧贴纸暂不支持逐帧精修，可在底栏调特效")
-            return
-        }
         selectedLayerId = layerId
         selectedSlotId = null
         showAddLayerMenu = false
         scope.launch {
-            busyMessage = "正在加载精修画布..."
+            busyMessage = if (target.isDynamic) "正在加载动态精修序列..." else "正在加载精修画布..."
             busyProgress = null
-            val loaded = withContext(Dispatchers.IO) {
-                assetStore.loadRefineData(target.assetId)
+            if (target.isDynamic) {
+                val loaded = withContext(Dispatchers.IO) {
+                    assetStore.loadDynamicRefineData(
+                        assetId = target.assetId,
+                        maskWidth = TemporalMaskStabilizer.DEFAULT_MASK_SIZE,
+                        maskHeight = TemporalMaskStabilizer.DEFAULT_MASK_SIZE,
+                        rgbSampler = { bmp -> OnnxCutoutEngine.sampleRgb320(bmp) },
+                    )
+                }
+                busyMessage = null
+                if (loaded == null) {
+                    showToast("该动态贴纸缺少可精修的原始帧数据")
+                    return@launch
+                }
+                pendingRefineData = null
+                pendingDynamicRefineData = loaded
+                pendingRefineLayerId = layerId
+                activeSubEditor = SubEditorMode.REFINE_CUTOUT
+            } else {
+                val loaded = withContext(Dispatchers.IO) {
+                    assetStore.loadRefineData(target.assetId)
+                }
+                busyMessage = null
+                if (loaded == null) {
+                    showToast("该贴纸缺少可精修的原图数据")
+                    return@launch
+                }
+                pendingDynamicRefineData = null
+                pendingRefineData = loaded
+                pendingRefineLayerId = layerId
+                activeSubEditor = SubEditorMode.REFINE_CUTOUT
             }
-            busyMessage = null
-            if (loaded == null) {
-                showToast("该贴纸缺少可精修的原图数据")
-                return@launch
-            }
-            pendingRefineLayerId = layerId
-            pendingRefineData = loaded
-            activeSubEditor = SubEditorMode.REFINE_CUTOUT
         }
     }
 
     fun dismissCutoutRefiner() {
         pendingRefineData = null
+        pendingDynamicRefineData = null
         pendingRefineLayerId = null
         if (activeSubEditor == SubEditorMode.REFINE_CUTOUT) {
             activeSubEditor = SubEditorMode.NONE
+        }
+    }
+
+    fun commitDynamicRefinedCutout(
+        keyframeDeltas: Map<Int, ByteArray>,
+        onCacheInvalidated: () -> Unit,
+    ) {
+        val layerId = pendingRefineLayerId ?: return
+        val refine = pendingDynamicRefineData ?: return
+        val target = doc.layers.firstOrNull { it.id == layerId } as? CutoutStickerLayer ?: return
+        pendingDynamicRefineData = null
+        pendingRefineLayerId = null
+        activeSubEditor = SubEditorMode.NONE
+
+        scope.launch {
+            busyMessage = "正在跨帧传播并合成动图..."
+            busyProgress = 0.05f
+            try {
+                withContext(Dispatchers.Default) {
+                    val finalMasks = TemporalMaskStabilizer.propagateAndApply(
+                        autoMasks = refine.autoMasks,
+                        rgbSamples = refine.rgbSamples,
+                        keyframeDeltas = keyframeDeltas,
+                        width = refine.maskWidth,
+                        height = refine.maskHeight,
+                    )
+                    val croppedFrames = OnnxCutoutEngine.composeDynamicFramesFromMasks(
+                        sourceFrames = refine.sourceFrames,
+                        masks320 = finalMasks,
+                        maskWidth = refine.maskWidth,
+                        maskHeight = refine.maskHeight,
+                        onProgress = { done, total ->
+                            scope.launch(Dispatchers.Main) {
+                                val frac = done.toFloat() / total.coerceAtLeast(1)
+                                busyProgress = 0.15f + frac * 0.80f
+                                busyMessage = "正在合成精修动图 ($done/$total)..."
+                            }
+                        },
+                    )
+                    assetStore.saveDynamicRefinedCutout(
+                        assetId = target.assetId,
+                        keyframeDeltas = keyframeDeltas,
+                        croppedFrames = croppedFrames,
+                    )
+                }
+                onCacheInvalidated()
+                assetVersion += 1
+                isPlayingAnimation = true
+                currentFrame = 0
+                showToast(
+                    if (keyframeDeltas.isEmpty()) "已恢复自动时序抠图" else "动态精修已应用 (${keyframeDeltas.size} 关键帧)",
+                )
+            } catch (t: Throwable) {
+                showToast("动态精修保存失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
         }
     }
 

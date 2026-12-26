@@ -5,9 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.LruCache
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -21,6 +25,16 @@ data class CutoutRefineData(
     val source: Bitmap,
     val autoMask: Bitmap,
     val currentMask: Bitmap,
+)
+
+data class DynamicCutoutRefineData(
+    val frameCount: Int,
+    val maskWidth: Int,
+    val maskHeight: Int,
+    val sourceFrames: List<Bitmap>,
+    val autoMasks: List<ByteArray>,
+    val rgbSamples: List<IntArray>,
+    val keyframeDeltas: Map<Int, ByteArray>,
 )
 
 data class LoadedAsset(
@@ -174,6 +188,105 @@ class AssetStore(private val context: Context) {
         return asset
     }
 
+    fun putDynamicCutoutWithRefineData(
+        assetId: String,
+        sourceFrames: List<Bitmap>,
+        autoMasks320: List<ByteArray>,
+        croppedFrames: List<Bitmap>,
+        exif: ExifInfo? = null,
+    ): LoadedAsset {
+        // Persist cropped frames first because putDynamicFrames clears assetDir.
+        val asset = putDynamicFrames(assetId = assetId, frames = croppedFrames, isCutout = true, exif = exif)
+        val dir = assetDir(assetId).apply { mkdirs() }
+        sourceFrames.forEachIndexed { i, src ->
+            writeBitmapToFile(File(dir, "dyn_src_$i.img"), ensureSoftwareArgb8888(src), useLossless = false)
+        }
+        autoMasks320.forEachIndexed { i, mask ->
+            writeGzipBytes(File(dir, "dyn_auto_$i.gz"), mask)
+        }
+        return asset
+    }
+
+    fun loadDynamicRefineData(
+        assetId: String,
+        maskWidth: Int = 320,
+        maskHeight: Int = 320,
+        rgbSampler: (Bitmap) -> IntArray,
+    ): DynamicCutoutRefineData? {
+        val asset = assets[assetId] ?: return null
+        if (!asset.isDynamic || asset.frameCount <= 1) return null
+        val dir = assetDir(assetId)
+        val count = asset.frameCount
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+
+        val sources = ArrayList<Bitmap>(count)
+        val autoMasks = ArrayList<ByteArray>(count)
+        val rgbSamples = ArrayList<IntArray>(count)
+        val keyframes = LinkedHashMap<Int, ByteArray>()
+
+        for (i in 0 until count) {
+            val srcFile = File(dir, "dyn_src_$i.img")
+            val maskFile = File(dir, "dyn_auto_$i.gz")
+            if (!srcFile.exists() || !maskFile.exists()) return null
+            val bmp = BitmapFactory.decodeFile(srcFile.absolutePath, opts) ?: return null
+            val mask = readGzipBytes(maskFile) ?: return null
+            if (mask.size < maskWidth * maskHeight) return null
+            sources.add(bmp)
+            autoMasks.add(mask)
+            rgbSamples.add(rgbSampler(bmp))
+
+            val kfFile = File(dir, "dyn_kf_$i.gz")
+            if (kfFile.exists()) {
+                readGzipBytes(kfFile)?.takeIf { it.size >= maskWidth * maskHeight }?.let {
+                    keyframes[i] = it
+                }
+            }
+        }
+
+        return DynamicCutoutRefineData(
+            frameCount = count,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
+            sourceFrames = sources,
+            autoMasks = autoMasks,
+            rgbSamples = rgbSamples,
+            keyframeDeltas = keyframes,
+        )
+    }
+
+    fun saveDynamicRefinedCutout(
+        assetId: String,
+        keyframeDeltas: Map<Int, ByteArray>,
+        croppedFrames: List<Bitmap>,
+    ): LoadedAsset? {
+        val existing = assets[assetId] ?: return null
+        if (croppedFrames.isEmpty()) return null
+        val dir = assetDir(assetId).apply { mkdirs() }
+
+        // Replace saved keyframe deltas
+        dir.listFiles { _, name -> name.startsWith("dyn_kf_") }?.forEach { it.delete() }
+        keyframeDeltas.forEach { (idx, delta) ->
+            writeGzipBytes(File(dir, "dyn_kf_$idx.gz"), delta)
+        }
+
+        // Overwrite rendered frames & refresh RAM/thumbnail cache
+        val first = ensureSoftwareArgb8888(croppedFrames.first())
+        croppedFrames.forEachIndexed { index, frame ->
+            val safe = if (index == 0) first else ensureSoftwareArgb8888(frame)
+            writeFrameToDisk(assetId, index, safe, useLossless = false)
+            ramCache.put(frameKey(assetId, index), safe)
+        }
+        thumbnails[assetId] = createThumbnail(first)
+
+        val updated = existing.copy(
+            frameCount = croppedFrames.size,
+            width = first.width,
+            height = first.height,
+        )
+        assets[assetId] = updated
+        return updated
+    }
+
     fun putDynamicFrames(
         assetId: String,
         frames: List<Bitmap>,
@@ -236,6 +349,23 @@ class AssetStore(private val context: Context) {
         if (!dir.exists()) dir.mkdirs()
         writeBitmapToFile(frameFile(assetId, frameIndex), bitmap, useLossless)
     }
+
+    private fun writeGzipBytes(file: File, data: ByteArray) {
+        GZIPOutputStream(FileOutputStream(file)).use { it.write(data) }
+    }
+
+    private fun readGzipBytes(file: File): ByteArray? = runCatching {
+        GZIPInputStream(FileInputStream(file)).use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+    }.getOrNull()
 
     private fun writeBitmapToFile(
         file: File,

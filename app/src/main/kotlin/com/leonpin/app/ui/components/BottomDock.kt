@@ -317,7 +317,7 @@ private fun CollageTabContent(
                         enabled = selectedIndex in 0 until doc.layers.lastIndex,
                         onClick = { state.moveLayerUp(selectedLayer.id) },
                     )
-                    if (selectedLayer is CutoutStickerLayer && !selectedLayer.isDynamic) {
+                    if (selectedLayer is CutoutStickerLayer) {
                         LayerInlineAction(
                             icon = Icons.Rounded.Brush,
                             label = "精修",

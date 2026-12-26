@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.leonpin.app.media.AssetStoreMath
+import com.leonpin.core.cutout.TemporalMaskStabilizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -19,6 +20,13 @@ data class CutoutBundle(
     val source: Bitmap,
     val autoMask: Bitmap,
     val croppedResult: Bitmap,
+)
+
+data class DynamicCutoutBundle(
+    val sourceFrames: List<Bitmap>,
+    val autoMasks320: List<ByteArray>,
+    val rgbSamples320: List<IntArray>,
+    val croppedFrames: List<Bitmap>,
 )
 
 class OnnxCutoutEngine(private val context: Context) {
@@ -49,20 +57,28 @@ class OnnxCutoutEngine(private val context: Context) {
     suspend fun cutoutFrames(
         frames: List<Bitmap>,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): List<Bitmap> = withContext(Dispatchers.Default) {
-        if (frames.isEmpty()) return@withContext emptyList()
+    ): List<Bitmap> {
+        if (frames.isEmpty()) return emptyList()
         if (frames.size == 1) {
             val single = cutoutBitmap(frames.first())
             onProgress(1, 1)
-            return@withContext listOf(single)
+            return listOf(single)
         }
+        return cutoutFramesWithMasks(frames, onProgress).croppedFrames
+    }
 
+    suspend fun cutoutFramesWithMasks(
+        frames: List<Bitmap>,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): DynamicCutoutBundle = withContext(Dispatchers.Default) {
+        require(frames.isNotEmpty()) { "Dynamic cutout requires at least one frame." }
         val firstWorking = prepareWorkingBitmap(frames.first(), MAX_DYNAMIC_DIM)
         val baseW = firstWorking.width
         val baseH = firstWorking.height
 
-        val maskedFrames = ArrayList<Bitmap>(frames.size)
-        val validBoxes = ArrayList<CropBounds>(frames.size)
+        val sourceFrames = ArrayList<Bitmap>(frames.size)
+        val rawMasks320 = ArrayList<ByteArray>(frames.size)
+        val rgbSamples320 = ArrayList<IntArray>(frames.size)
 
         frames.forEachIndexed { index, frame ->
             val working = if (index == 0) {
@@ -70,30 +86,34 @@ class OnnxCutoutEngine(private val context: Context) {
             } else {
                 normalizeFrameSize(frame, baseW, baseH)
             }
-            val (masked, box) = runMaskOnWorkingBitmap(working)
-            maskedFrames.add(masked)
-            if (box != null) {
-                validBoxes.add(box)
-            }
+            sourceFrames.add(working)
+            val rgb320 = sampleRgb320(working)
+            rgbSamples320.add(rgb320)
+            rawMasks320.add(generateMask320Bytes(working))
             onProgress(index + 1, frames.size)
         }
 
-        val unified = CutoutMath.unionBounds(validBoxes, baseW, baseH)
-            ?: CropBounds(0, 0, baseW, baseH)
+        // Default automatic temporal stabilization suppresses frame-to-frame flicker
+        val stabilizedMasks = TemporalMaskStabilizer.stabilizeAutoMasks(
+            rawMasks = rawMasks320,
+            rgbSamples = rgbSamples320,
+            width = MODEL_INPUT_SIZE,
+            height = MODEL_INPUT_SIZE,
+        )
 
-        if (unified.left == 0 && unified.top == 0 && unified.right == baseW && unified.bottom == baseH) {
-            return@withContext maskedFrames
-        }
+        val croppedFrames = composeDynamicFramesFromMasks(
+            sourceFrames = sourceFrames,
+            masks320 = stabilizedMasks,
+            maskWidth = MODEL_INPUT_SIZE,
+            maskHeight = MODEL_INPUT_SIZE,
+        )
 
-        maskedFrames.map { masked ->
-            Bitmap.createBitmap(
-                masked,
-                unified.left,
-                unified.top,
-                unified.width,
-                unified.height,
-            )
-        }
+        DynamicCutoutBundle(
+            sourceFrames = sourceFrames,
+            autoMasks320 = stabilizedMasks,
+            rgbSamples320 = rgbSamples320,
+            croppedFrames = croppedFrames,
+        )
     }
 
     fun close() {
@@ -156,6 +176,51 @@ class OnnxCutoutEngine(private val context: Context) {
             tmp.delete()
         }
         return target
+    }
+
+    private fun generateMask320Bytes(working: Bitmap): ByteArray {
+        val rawMask = runOnnxInference(working)
+        val normMask = rawMask?.let { CutoutMath.normalizeMask(it) }
+        val expected = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
+
+        if (normMask != null && normMask.size >= expected) {
+            val bytes = ByteArray(expected) { idx ->
+                CutoutMath.featherAlpha(normMask[idx]).toByte()
+            }
+            // Verify mask isn't completely empty
+            var visible = 0
+            for (b in bytes) {
+                if ((b.toInt() and 0xFF) >= 16) visible++
+            }
+            if (visible >= (expected * 0.004f).toInt()) {
+                return bytes
+            }
+        }
+
+        // Soft center ellipse fallback at 320x320
+        val cx = MODEL_INPUT_SIZE * 0.5f
+        val cy = MODEL_INPUT_SIZE * 0.5f
+        val rx = MODEL_INPUT_SIZE * 0.44f
+        val ry = MODEL_INPUT_SIZE * 0.44f
+        val out = ByteArray(expected)
+        for (y in 0 until MODEL_INPUT_SIZE) {
+            val dy = (y - cy) / ry
+            val row = y * MODEL_INPUT_SIZE
+            for (x in 0 until MODEL_INPUT_SIZE) {
+                val dx = (x - cx) / rx
+                val dist = hypot(dx, dy)
+                val factor = when {
+                    dist <= 0.88f -> 1f
+                    dist >= 1.0f -> 0f
+                    else -> {
+                        val t = (1f - dist) / 0.12f
+                        t * t * (3f - 2f * t)
+                    }
+                }
+                out[row + x] = (255f * factor).toInt().coerceIn(0, 255).toByte()
+            }
+        }
+        return out
     }
 
     private fun generateAlphaMask(working: Bitmap): Bitmap {
@@ -379,6 +444,83 @@ class OnnxCutoutEngine(private val context: Context) {
         private const val MODEL_INPUT_SIZE = 320
         private const val MAX_SINGLE_DIM = 1440
         private const val MAX_DYNAMIC_DIM = 720
+
+        fun sampleRgb320(bitmap: Bitmap): IntArray {
+            val resized = if (bitmap.width == MODEL_INPUT_SIZE && bitmap.height == MODEL_INPUT_SIZE) {
+                bitmap
+            } else {
+                Bitmap.createScaledBitmap(bitmap, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, true)
+            }
+            val pixels = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE)
+            resized.getPixels(pixels, 0, MODEL_INPUT_SIZE, 0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+            if (resized !== bitmap) resized.recycle()
+            return pixels
+        }
+
+        fun maskBytesToBitmap(maskBytes: ByteArray, width: Int, height: Int): Bitmap {
+            val pixels = IntArray(width * height) { idx ->
+                val a = maskBytes[idx].toInt() and 0xFF
+                (a shl 24) or 0x00FFFFFF
+            }
+            return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        }
+
+        fun composeDynamicFramesFromMasks(
+            sourceFrames: List<Bitmap>,
+            masks320: List<ByteArray>,
+            maskWidth: Int = MODEL_INPUT_SIZE,
+            maskHeight: Int = MODEL_INPUT_SIZE,
+            onProgress: (Int, Int) -> Unit = { _, _ -> },
+        ): List<Bitmap> {
+            if (sourceFrames.isEmpty()) return emptyList()
+            val baseW = sourceFrames.first().width
+            val baseH = sourceFrames.first().height
+            val maskedFrames = ArrayList<Bitmap>(sourceFrames.size)
+            val validBoxes = ArrayList<CropBounds>(sourceFrames.size)
+
+            for (i in sourceFrames.indices) {
+                val src = sourceFrames[i]
+                val maskBytes = masks320.getOrElse(i) { masks320.last() }
+                val smallMask = maskBytesToBitmap(maskBytes, maskWidth, maskHeight)
+                val fullMask = if (src.width == maskWidth && src.height == maskHeight) {
+                    smallMask
+                } else {
+                    Bitmap.createScaledBitmap(smallMask, src.width, src.height, true).also {
+                        smallMask.recycle()
+                    }
+                }
+                val srcPixels = IntArray(src.width * src.height)
+                val maskPixels = IntArray(src.width * src.height)
+                src.getPixels(srcPixels, 0, src.width, 0, 0, src.width, src.height)
+                fullMask.getPixels(maskPixels, 0, src.width, 0, 0, src.width, src.height)
+                fullMask.recycle()
+
+                val outPixels = IntArray(srcPixels.size)
+                for (p in outPixels.indices) {
+                    val ma = (maskPixels[p] ushr 24) and 0xFF
+                    val sa = (srcPixels[p] ushr 24) and 0xFF
+                    outPixels[p] = (((sa * ma) / 255) shl 24) or (srcPixels[p] and 0x00FFFFFF)
+                }
+                val masked = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                masked.setPixels(outPixels, 0, src.width, 0, 0, src.width, src.height)
+                maskedFrames.add(masked)
+                CutoutMath.computeForegroundBounds(outPixels, src.width, src.height)?.let {
+                    validBoxes.add(it)
+                }
+                onProgress(i + 1, sourceFrames.size)
+            }
+
+            val unified = CutoutMath.unionBounds(validBoxes, baseW, baseH)
+                ?: CropBounds(0, 0, baseW, baseH)
+            if (unified.left == 0 && unified.top == 0 && unified.right == baseW && unified.bottom == baseH) {
+                return maskedFrames
+            }
+            return maskedFrames.map { masked ->
+                Bitmap.createBitmap(masked, unified.left, unified.top, unified.width, unified.height).also {
+                    masked.recycle()
+                }
+            }
+        }
 
         fun composeCutoutFromMask(source: Bitmap, mask: Bitmap): Bitmap {
             val w = source.width

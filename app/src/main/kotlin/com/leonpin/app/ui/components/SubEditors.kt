@@ -510,24 +510,22 @@ fun StickerSubEditor(
                         )
                     }
                 }
-                if (!layer.isDynamic) {
-                    Surface(
-                        modifier = Modifier.clickable {
-                            state.confirmSubEditor()
-                            onOpenRefine(layer.id)
-                        },
-                        shape = RoundedCornerShape(50),
-                        color = LeonPinColors.PrimarySoft,
-                        border = BorderStroke(1.dp, LeonPinColors.Primary.copy(alpha = 0.35f)),
-                    ) {
-                        Text(
-                            text = "精修主体",
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = LeonPinColors.Primary,
-                        )
-                    }
+                Surface(
+                    modifier = Modifier.clickable {
+                        state.confirmSubEditor()
+                        onOpenRefine(layer.id)
+                    },
+                    shape = RoundedCornerShape(50),
+                    color = LeonPinColors.PrimarySoft,
+                    border = BorderStroke(1.dp, LeonPinColors.Primary.copy(alpha = 0.35f)),
+                ) {
+                    Text(
+                        text = if (layer.isDynamic) "动态精修" else "精修主体",
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = LeonPinColors.Primary,
+                    )
                 }
             }
 
