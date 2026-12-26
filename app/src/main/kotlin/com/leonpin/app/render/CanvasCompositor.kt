@@ -21,6 +21,7 @@ import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.AssetStoreMath
 import com.leonpin.core.layout.DividerHandle
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasDocument
@@ -41,6 +42,7 @@ import com.leonpin.core.model.TextFontStyle
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextPathMode
 import com.leonpin.core.model.TextVisualStyle
+import com.leonpin.core.model.WallSeamStyle
 import com.leonpin.core.model.WatermarkStyle
 import com.leonpin.core.text.TextAnimationEvaluator
 import kotlin.math.PI
@@ -214,6 +216,11 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
     ) {
         drawPaperBackground(canvas, wf, hf, minDim, doc.background)
 
+        if (doc.wallMode.enabled) {
+            renderFreeformWall(canvas, wf, hf, minDim, doc, assetStore, frameIndex, isExport)
+            return
+        }
+
         val resolved = SplitTreeLayout.resolve(doc.splitRoot)
         val seamMetrics = computeSeamMetrics(doc.seam, minDim)
         val gridBounds = RectF(
@@ -310,9 +317,13 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         val smallH = (height * scale).roundToInt().coerceIn(48, maxH)
         val intensityBucket = (intensity * 20f).roundToInt().coerceIn(1, 20)
 
-        val bgSig = 31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
-            doc.slotMedia.hashCode()
-        val hasDynamicSlot = doc.slotMedia.values.any { it.isDynamic }
+        val bgSig = 31 * (31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
+            doc.slotMedia.hashCode()) + doc.wallMode.hashCode()
+        val hasDynamicSlot = if (doc.wallMode.enabled) {
+            doc.wallMode.items.any { it.isDynamic }
+        } else {
+            doc.slotMedia.values.any { it.isDynamic }
+        }
         val frameKey = if (hasDynamicSlot) frameIndex else 0
         val cacheKey = "fltbg_${filter.ordinal}_${smallW}x${smallH}_${bgSig}_${frameKey}_${intensityBucket}_${isExport}"
 
@@ -528,6 +539,87 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             )
         }
         canvas.drawRect(0f, 0f, width, height, paint)
+    }
+
+    private fun renderFreeformWall(
+        canvas: Canvas,
+        wf: Float,
+        hf: Float,
+        minDim: Float,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isExport: Boolean,
+    ) {
+        val wall = doc.wallMode
+        if (wall.items.isEmpty()) return
+
+        val ordered = WallLayoutEngine.sortItems(wall.items, wall.sort, wall.randomSeed)
+        val itemMap = ordered.associateBy { it.id }
+        val rects = WallLayoutEngine.resolve(ordered, wall.layout, doc.aspect, wall.densityDelta)
+
+        val densityFactor = when {
+            ordered.size >= 80 -> 0.45f
+            ordered.size >= 36 -> 0.65f
+            else -> 1.0f
+        }
+        val (gap, outerMargin, cornerRadius, matteColor) = when (wall.seam) {
+            WallSeamStyle.NONE -> listOf(0f, 0f, 0f, null)
+            WallSeamStyle.THIN_WHITE -> listOf(minDim * 0.007f * densityFactor, minDim * 0.012f, minDim * 0.004f, 0xFFFDFDFB.toInt())
+            WallSeamStyle.WIDE_WHITE -> listOf(minDim * 0.018f * densityFactor, minDim * 0.028f, minDim * 0.008f, 0xFFFDFDFB.toInt())
+            WallSeamStyle.THIN_BLACK -> listOf(minDim * 0.007f * densityFactor, minDim * 0.012f, minDim * 0.003f, 0xFF171B19.toInt())
+            WallSeamStyle.WIDE_BLACK -> listOf(minDim * 0.018f * densityFactor, minDim * 0.028f, minDim * 0.006f, 0xFF171B19.toInt())
+            WallSeamStyle.ROUNDED -> listOf(minDim * 0.012f * densityFactor, minDim * 0.018f, minDim * 0.022f * densityFactor, null)
+        }
+        val gapF = gap as Float
+        val marginF = outerMargin as Float
+        val radiusF = cornerRadius as Float
+        val matteInt = matteColor as Int?
+
+        val gridBounds = RectF(marginF, marginF, wf - marginF, hf - marginF)
+        if (matteInt != null) {
+            solidPaint.color = matteInt
+            canvas.drawRect(0f, 0f, wf, hf, solidPaint)
+        }
+
+        val halfGap = gapF * 0.5f
+        val cellRect = RectF()
+        val clipPath = Path()
+        for (cell in rects) {
+            val item = itemMap[cell.itemId] ?: continue
+            val l = gridBounds.left + cell.left * gridBounds.width() + (if (cell.left > 0.001f) halfGap else 0f)
+            val t = gridBounds.top + cell.top * gridBounds.height() + (if (cell.top > 0.001f) halfGap else 0f)
+            val r = gridBounds.left + cell.right * gridBounds.width() - (if (cell.right < 0.999f) halfGap else 0f)
+            val b = gridBounds.top + cell.bottom * gridBounds.height() - (if (cell.bottom < 0.999f) halfGap else 0f)
+            if (r - l <= 1f || b - t <= 1f) continue
+            cellRect.set(l, t, r, b)
+
+            val streamedExportBmp = if (isExport && !item.isDynamic && item.uriString.isNotBlank()) {
+                assetStore.decodeWallCellForExport(
+                    uriString = item.uriString,
+                    targetW = cellRect.width().roundToInt(),
+                    targetH = cellRect.height().roundToInt(),
+                )
+            } else {
+                null
+            }
+            val bmp = streamedExportBmp ?: assetStore.getFrameBitmap(item.liveAssetId ?: item.thumbAssetId, frameIndex)
+            if (bmp != null) {
+                val save = canvas.save()
+                if (radiusF > 0.5f) {
+                    clipPath.reset()
+                    clipPath.addRoundRect(cellRect, radiusF, radiusF, Path.Direction.CW)
+                    canvas.clipPath(clipPath)
+                } else {
+                    canvas.clipRect(cellRect)
+                }
+                drawCenterCroppedBitmap(canvas, bmp, cellRect, 0f, 0f, 1f)
+                canvas.restoreToCount(save)
+            }
+            if (streamedExportBmp != null && !streamedExportBmp.isRecycled) {
+                streamedExportBmp.recycle()
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

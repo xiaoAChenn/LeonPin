@@ -23,6 +23,7 @@ import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.core.cutout.TemporalMaskStabilizer
 import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
@@ -44,6 +45,10 @@ import com.leonpin.core.model.TextFillMode
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextPathMode
 import com.leonpin.core.model.UndoStack
+import com.leonpin.core.model.WallLayoutType
+import com.leonpin.core.model.WallModeConfig
+import com.leonpin.core.model.WallSeamStyle
+import com.leonpin.core.model.WallSortMode
 import com.leonpin.core.text.ColorHarmony
 import com.leonpin.core.text.FreehandPathSmoother
 import com.leonpin.core.text.HarmonyPalette
@@ -91,6 +96,7 @@ enum class PendingImportTarget {
     PHOTO_CARD_RAW,
     PHOTO_CARD_PLAYER,
     TEXT_FILL_PHOTOS,
+    WALL_PHOTOS,
 }
 
 data class PendingMotionChoice(
@@ -304,6 +310,7 @@ class EditorViewModel(
             template = preset,
             splitRoot = newRoot,
             slotMedia = keptMedia,
+            wallMode = doc.wallMode.copy(enabled = false),
         )
         if (selectedSlotId != null && selectedSlotId !in validIds) {
             selectedSlotId = validIds.firstOrNull()
@@ -819,6 +826,109 @@ class EditorViewModel(
         }
     }
 
+    // ---- Phase 3 Freeform 128-Photo Wall ----
+
+    fun enterWallMode() {
+        showAddLayerMenu = false
+        selectedSlotId = null
+        if (!doc.wallMode.enabled) {
+            commitDoc(doc.copy(wallMode = doc.wallMode.copy(enabled = true)))
+        }
+    }
+
+    fun setWallLayout(layout: WallLayoutType) {
+        commitDoc(doc.copy(wallMode = doc.wallMode.copy(enabled = true, layout = layout)))
+    }
+
+    fun setWallSeam(seam: WallSeamStyle) {
+        commitDoc(doc.copy(wallMode = doc.wallMode.copy(enabled = true, seam = seam)))
+    }
+
+    fun setWallSort(sort: WallSortMode) {
+        val nextSeed = if (sort == WallSortMode.RANDOM) doc.wallMode.randomSeed + 1 else doc.wallMode.randomSeed
+        commitDoc(doc.copy(wallMode = doc.wallMode.copy(enabled = true, sort = sort, randomSeed = nextSeed)))
+    }
+
+    fun adjustWallDensity(deltaStep: Int) {
+        val next = (doc.wallMode.densityDelta + deltaStep).coerceIn(-2, 2)
+        if (next == doc.wallMode.densityDelta) return
+        commitDoc(doc.copy(wallMode = doc.wallMode.copy(enabled = true, densityDelta = next)))
+    }
+
+    fun clearWallPhotos() {
+        if (doc.wallMode.items.isEmpty()) return
+        commitDoc(doc.copy(wallMode = WallModeConfig(enabled = true)))
+        showToast("已清空自由拼图墙")
+    }
+
+    fun onWallPhotosPicked(uris: List<Uri>, keepLive: Boolean, append: Boolean = true) {
+        if (uris.isEmpty() || busyMessage != null) return
+        showAddLayerMenu = false
+        val existingItems = if (append && doc.wallMode.enabled) doc.wallMode.items else emptyList()
+        val remainingCap = (WallLayoutEngine.MAX_WALL_ITEMS - existingItems.size).coerceAtLeast(0)
+        if (remainingCap <= 0) {
+            showToast("自由拼图墙已达 ${WallLayoutEngine.MAX_WALL_ITEMS} 张上限")
+            return
+        }
+        val toImport = uris.take(remainingCap)
+        val existingLive = existingItems.count { it.isDynamic }
+
+        scope.launch {
+            busyMessage = "正在导入自由拼图墙 (0/${toImport.size})..."
+            busyProgress = 0.02f
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    mediaImportService.importWallItems(
+                        uris = toImport,
+                        keepLive = keepLive,
+                        existingLiveCount = existingLive,
+                        onProgress = { p ->
+                            scope.launch(Dispatchers.Main) {
+                                val done = (p * toImport.size).roundToInt().coerceIn(1, toImport.size)
+                                busyProgress = p
+                                busyMessage = "正在导入自由拼图墙 ($done/${toImport.size})..."
+                            }
+                        },
+                    )
+                }
+                if (res.items.isNotEmpty()) {
+                    assetVersion += 1
+                    val merged = existingItems + res.items
+                    commitDoc(
+                        doc.copy(
+                            wallMode = doc.wallMode.copy(
+                                enabled = true,
+                                items = merged,
+                            ),
+                        ),
+                    )
+                    selectedSlotId = null
+                    selectedLayerId = null
+                    if (res.liveCount > 0) {
+                        isPlayingAnimation = true
+                        currentFrame = 0
+                    }
+                    val toast = when {
+                        res.downgradedLiveCount > 0 ->
+                            "自由拼图最多支持 ${WallLayoutEngine.MAX_WALL_LIVE_ITEMS} 张实况同播，其余 ${res.downgradedLiveCount} 张已转为高清静图"
+                        res.liveCount > 0 ->
+                            "已拼入 ${merged.size} 张照片（含 ${existingLive + res.liveCount} 张实况）"
+                        else ->
+                            "已拼入 ${merged.size} 张照片，可切换 5 种布局与明度/色调排序"
+                    }
+                    showToast(toast)
+                } else {
+                    showToast("未能读取所选照片")
+                }
+            } catch (t: Throwable) {
+                showToast("自由拼图导入失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
+        }
+    }
+
     // ---- Style Actions ----
 
     fun setAspect(aspect: CanvasAspect) = commitDoc(doc.copy(aspect = aspect))
@@ -1263,7 +1373,8 @@ class EditorViewModel(
                         )
                         PendingImportTarget.PHOTO_CARD_RAW,
                         PendingImportTarget.PHOTO_CARD_PLAYER,
-                        PendingImportTarget.TEXT_FILL_PHOTOS -> mediaImportService.importPhotoCard(
+                        PendingImportTarget.TEXT_FILL_PHOTOS,
+                        PendingImportTarget.WALL_PHOTOS -> mediaImportService.importPhotoCard(
                             uri = uri,
                             preferDynamic = preferDynamic,
                             allowDynamic = allowDynamic,
@@ -1345,7 +1456,8 @@ class EditorViewModel(
                         selectedSlotId = null
                     }
 
-                    PendingImportTarget.TEXT_FILL_PHOTOS -> Unit
+                    PendingImportTarget.TEXT_FILL_PHOTOS,
+                    PendingImportTarget.WALL_PHOTOS -> Unit
                 }
 
                 if (asset.isDynamic) {

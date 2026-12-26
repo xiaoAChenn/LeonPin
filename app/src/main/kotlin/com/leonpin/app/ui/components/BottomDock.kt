@@ -77,6 +77,7 @@ import com.leonpin.app.ui.PendingImportTarget
 import com.leonpin.app.ui.StyleSubTab
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CutoutStickerLayer
@@ -88,6 +89,9 @@ import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
 import com.leonpin.core.model.TemplatePreset
 import com.leonpin.core.model.TextLayer
+import com.leonpin.core.model.WallLayoutType
+import com.leonpin.core.model.WallSeamStyle
+import com.leonpin.core.model.WallSortMode
 import com.leonpin.core.model.WatermarkStyle
 
 @Composable
@@ -96,6 +100,7 @@ fun BottomDock(
     assetStore: AssetStore,
     onRequestMediaPick: (PendingImportTarget) -> Unit,
     onRequestBatchSlots: () -> Unit,
+    onRequestWallPhotos: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -117,6 +122,7 @@ fun BottomDock(
                     assetStore = assetStore,
                     onRequestMediaPick = onRequestMediaPick,
                     onRequestBatchSlots = onRequestBatchSlots,
+                    onRequestWallPhotos = onRequestWallPhotos,
                 )
                 MainTab.STYLE -> StyleTabContent(state = state)
             }
@@ -167,10 +173,11 @@ private fun CollageTabContent(
     assetStore: AssetStore,
     onRequestMediaPick: (PendingImportTarget) -> Unit,
     onRequestBatchSlots: () -> Unit,
+    onRequestWallPhotos: () -> Unit,
 ) {
     val doc = state.doc
 
-    // Row 1: 9 template miniatures + 批量选图 + 网格调整 buttons
+    // Row 1: 自由拼图墙 + 9 template miniatures + 批量选图 + 网格调整 buttons
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -182,10 +189,26 @@ private fun CollageTabContent(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(end = 8.dp),
         ) {
+            item(key = "freeform_wall") {
+                FreeformWallChip(
+                    selected = doc.wallMode.enabled,
+                    count = doc.wallMode.items.size,
+                    onClick = {
+                        if (doc.wallMode.enabled && doc.wallMode.items.isEmpty()) {
+                            onRequestWallPhotos()
+                        } else if (!doc.wallMode.enabled) {
+                            state.enterWallMode()
+                            if (doc.wallMode.items.isEmpty()) {
+                                onRequestWallPhotos()
+                            }
+                        }
+                    },
+                )
+            }
             items(TemplatePreset.entries) { preset ->
                 TemplatePresetChip(
                     preset = preset,
-                    selected = doc.template == preset,
+                    selected = !doc.wallMode.enabled && doc.template == preset,
                     onClick = { state.selectTemplate(preset) },
                 )
             }
@@ -195,7 +218,9 @@ private fun CollageTabContent(
         Surface(
             modifier = Modifier
                 .size(width = 56.dp, height = 54.dp)
-                .clickable(onClick = onRequestBatchSlots),
+                .clickable(
+                    onClick = if (doc.wallMode.enabled) onRequestWallPhotos else onRequestBatchSlots,
+                ),
             shape = RoundedCornerShape(12.dp),
             color = LeonPinColors.Primary,
         ) {
@@ -205,13 +230,13 @@ private fun CollageTabContent(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.PhotoLibrary,
-                    contentDescription = "批量选图",
+                    contentDescription = if (doc.wallMode.enabled) "自由选图" else "批量选图",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "批量选图",
+                    text = if (doc.wallMode.enabled) "加图" else "批量选图",
                     color = Color.White,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -247,6 +272,90 @@ private fun CollageTabContent(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
+            }
+        }
+    }
+
+    // Freeform Wall 3-row Pinple control panel (布局 / 缝隙 / 排序 + density)
+    AnimatedVisibility(visible = doc.wallMode.enabled) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(LeonPinColors.Backdrop)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "自由拼图 ${doc.wallMode.items.size}/${WallLayoutEngine.MAX_WALL_ITEMS}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LeonPinColors.Ink,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    WallMiniPill(label = "疏 -", selected = false, onClick = { state.adjustWallDensity(-1) })
+                    WallMiniPill(label = "密 +", selected = false, onClick = { state.adjustWallDensity(1) })
+                    if (doc.wallMode.items.isNotEmpty()) {
+                        WallMiniPill(label = "清空", selected = false, onClick = { state.clearWallPhotos() })
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("布局", fontSize = 10.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(26.dp))
+                WallLayoutType.entries.forEach { lt ->
+                    WallMiniPill(
+                        label = lt.label,
+                        selected = doc.wallMode.layout == lt,
+                        onClick = { state.setWallLayout(lt) },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("缝隙", fontSize = 10.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(26.dp))
+                WallSeamStyle.entries.forEach { sm ->
+                    WallMiniPill(
+                        label = sm.label,
+                        selected = doc.wallMode.seam == sm,
+                        onClick = { state.setWallSeam(sm) },
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("排序", fontSize = 10.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(26.dp))
+                WallSortMode.entries.forEach { st ->
+                    WallMiniPill(
+                        label = st.label,
+                        selected = doc.wallMode.sort == st,
+                        onClick = { state.setWallSort(st) },
+                    )
+                }
             }
         }
     }
@@ -840,6 +949,80 @@ private fun StyleTabContent(state: EditorViewModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FreeformWallChip(
+    selected: Boolean,
+    count: Int,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .size(width = 52.dp, height = 54.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) LeonPinColors.PrimarySoft else LeonPinColors.SurfacePure,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Canvas(modifier = Modifier.size(22.dp)) {
+                val c = if (selected) LeonPinColors.Primary else LeonPinColors.InkSecondary
+                val step = size.width / 4f
+                for (r in 0..3) {
+                    for (col in 0..3) {
+                        val alpha = if ((r + col) % 2 == 0) 0.9f else 0.45f
+                        drawRoundRect(
+                            color = c.copy(alpha = alpha),
+                            topLeft = Offset(col * step + 0.8f, r * step + 0.8f),
+                            size = Size((step - 1.6f).coerceAtLeast(1f), (step - 1.6f).coerceAtLeast(1f)),
+                            cornerRadius = CornerRadius(1.2f, 1.2f),
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = if (selected && count > 0) "$count/128" else "自由",
+                fontSize = 9.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) LeonPinColors.Primary else LeonPinColors.InkSecondary,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WallMiniPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(50),
+        color = if (selected) LeonPinColors.Primary else LeonPinColors.SurfacePure,
+        border = BorderStroke(1.dp, if (selected) LeonPinColors.Primary else LeonPinColors.Border),
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.5.dp),
+            fontSize = 10.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) Color.White else LeonPinColors.Ink,
+            maxLines = 1,
+        )
     }
 }
 

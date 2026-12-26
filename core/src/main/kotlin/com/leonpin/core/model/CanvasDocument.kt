@@ -277,6 +277,55 @@ data class TextLayer(
         get() = motionEffect != TextMotionEffect.NONE
 }
 
+enum class WallLayoutType(val label: String) {
+    UNIFORM("规整"),
+    ADAPTIVE("自适应"),
+    HERO("主角"),
+    MASONRY("瀑布流"),
+    FILMSTRIP("胶片"),
+}
+
+enum class WallSeamStyle(val label: String) {
+    NONE("无缝"),
+    THIN_WHITE("细白"),
+    WIDE_WHITE("宽白"),
+    THIN_BLACK("细黑"),
+    WIDE_BLACK("宽黑"),
+    ROUNDED("圆角"),
+}
+
+enum class WallSortMode(val label: String) {
+    DEFAULT("默认"),
+    LUMINANCE("明度"),
+    HUE("色调"),
+    TIME("时间"),
+    RANDOM("随机"),
+}
+
+data class WallItem(
+    val id: String,
+    val uriString: String,
+    val thumbAssetId: String,
+    val liveAssetId: String? = null,
+    val aspectRatio: Float = 1f,
+    val luminance: Float = 0.5f,
+    val hue: Float = 0f,
+    val saturation: Float = 0f,
+    val dateTakenMs: Long = 0L,
+    val isDynamic: Boolean = false,
+    val frameCount: Int = 1,
+)
+
+data class WallModeConfig(
+    val enabled: Boolean = false,
+    val items: List<WallItem> = emptyList(),
+    val layout: WallLayoutType = WallLayoutType.UNIFORM,
+    val seam: WallSeamStyle = WallSeamStyle.THIN_WHITE,
+    val sort: WallSortMode = WallSortMode.DEFAULT,
+    val densityDelta: Int = 0,
+    val randomSeed: Int = 0,
+)
+
 data class ExifWatermarkConfig(
     val enabled: Boolean = false,
     val style: WatermarkStyle = WatermarkStyle.FLOAT_TEXT,
@@ -302,6 +351,7 @@ data class CanvasDocument(
     val backgroundBlurIntensity: Float = 0f,
     val backgroundFilter: BackgroundPhotoFilter = BackgroundPhotoFilter.NONE,
     val backgroundFilterIntensity: Float = 0.55f,
+    val wallMode: WallModeConfig = WallModeConfig(),
 ) {
     fun effectiveBackgroundFilter(): BackgroundPhotoFilter = when {
         backgroundFilter != BackgroundPhotoFilter.NONE -> backgroundFilter
@@ -325,7 +375,11 @@ data class CanvasDocument(
         return copy(slotMedia = next)
     }
     fun dynamicMediaCount(): Int {
-        val dynamicSlots = slotMedia.values.count { it.isDynamic }
+        val dynamicSlots = if (wallMode.enabled) {
+            wallMode.items.count { it.isDynamic }
+        } else {
+            slotMedia.values.count { it.isDynamic }
+        }
         val dynamicLayers = layers.count { layer ->
             (layer is CutoutStickerLayer || layer is PhotoCardLayer) && layer.isDynamic
         }
@@ -340,9 +394,17 @@ data class CanvasDocument(
 
     fun maxDynamicFrameCount(): Int {
         var maxFrames = 1
-        for (media in slotMedia.values) {
-            if (media.isDynamic && media.frameCount > maxFrames) {
-                maxFrames = media.frameCount
+        if (wallMode.enabled) {
+            for (item in wallMode.items) {
+                if (item.isDynamic && item.frameCount > maxFrames) {
+                    maxFrames = item.frameCount
+                }
+            }
+        } else {
+            for (media in slotMedia.values) {
+                if (media.isDynamic && media.frameCount > maxFrames) {
+                    maxFrames = media.frameCount
+                }
             }
         }
         for (layer in layers) {

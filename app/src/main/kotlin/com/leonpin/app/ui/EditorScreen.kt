@@ -62,6 +62,7 @@ import com.leonpin.app.ui.components.ToastBanner
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.app.ui.theme.LeonPinLogo
 import com.leonpin.core.layout.MAX_BATCH_SLOTS
+import com.leonpin.core.layout.WallLayoutEngine
 
 private data class GalleryPickerRequest(
     val target: PendingImportTarget,
@@ -105,6 +106,7 @@ fun EditorScreen(
                     keepLive = keepLive,
                 )
                 req.target == PendingImportTarget.TEXT_FILL_PHOTOS -> state.onTextFillPhotosPicked(uris)
+                req.target == PendingImportTarget.WALL_PHOTOS -> state.onWallPhotosPicked(uris, keepLive = keepLive)
                 else -> state.onMediaPicked(uri = uris.first(), target = req.target, slotId = req.slotId)
             }
         }
@@ -246,6 +248,14 @@ fun EditorScreen(
                             allowMultiSelect = true,
                         )
                     },
+                    onRequestWallPhotos = {
+                        launchGallery(
+                            target = PendingImportTarget.WALL_PHOTOS,
+                            slotId = null,
+                            allowMultiSelect = true,
+                            maxSelection = WallLayoutEngine.MAX_WALL_ITEMS,
+                        )
+                    },
                 )
             }
         }
@@ -320,6 +330,8 @@ fun EditorScreen(
         val activeGallery = galleryRequest
         if (activeGallery != null) {
             val hint = when {
+                activeGallery.target == PendingImportTarget.WALL_PHOTOS ->
+                    "自由拼图可多选 1~${WallLayoutEngine.MAX_WALL_ITEMS} 张（最多 ${WallLayoutEngine.MAX_WALL_LIVE_ITEMS} 张实况同播）"
                 activeGallery.target == PendingImportTarget.TEXT_FILL_PHOTOS -> "可多选 1~36 张照片填入文字笔画"
                 activeGallery.allowMultiSelect -> "可多选 1~${activeGallery.maxSelection} 张，按序号自动填入拼图网格"
                 activeGallery.target == PendingImportTarget.CUTOUT_STICKER -> "单选 1 张主体照片，将自动离线抠图"
@@ -337,6 +349,9 @@ fun EditorScreen(
                     when {
                         activeGallery.target == PendingImportTarget.TEXT_FILL_PHOTOS -> {
                             state.onTextFillPhotosPicked(uris)
+                        }
+                        activeGallery.target == PendingImportTarget.WALL_PHOTOS -> {
+                            state.onWallPhotosPicked(uris, keepLive = keepLive)
                         }
                         activeGallery.target == PendingImportTarget.SLOT && activeGallery.allowMultiSelect -> {
                             state.onBatchSlotsPicked(

@@ -10,9 +10,12 @@ import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import com.leonpin.app.cutout.CropBounds
 import com.leonpin.app.cutout.OnnxCutoutEngine
+import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.media.MotionPhotoExtractor
 import com.leonpin.core.model.MAX_DYNAMIC_DURATION_MS
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
+import com.leonpin.core.model.WallItem
+import com.leonpin.core.text.ColorHarmony
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -32,6 +35,12 @@ data class ExtractedInPlaceSubject(
     val sourceWidth: Int,
     val sourceHeight: Int,
     val cropBounds: CropBounds,
+)
+
+data class WallImportResult(
+    val items: List<WallItem>,
+    val liveCount: Int,
+    val downgradedLiveCount: Int,
 )
 
 class MediaImportService(
@@ -120,6 +129,135 @@ class MediaImportService(
                 cropBounds = bundle.cropBounds,
             )
         }
+    }
+
+    suspend fun importWallItems(
+        uris: List<Uri>,
+        keepLive: Boolean,
+        existingLiveCount: Int = 0,
+        onProgress: (Float) -> Unit = {},
+    ): WallImportResult = withContext(Dispatchers.IO) {
+        val chosen = uris.take(WallLayoutEngine.MAX_WALL_ITEMS)
+        val out = ArrayList<WallItem>(chosen.size)
+        var liveUsed = existingLiveCount
+        var downgraded = 0
+
+        chosen.forEachIndexed { idx, uri ->
+            val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+            val isVideo = mime.startsWith("video/")
+            val rawBytes = if (!isVideo && keepLive) readUriBytesLimited(uri, MAX_PROBE_BYTES) else null
+            val mp4Bytes = rawBytes?.let { MotionPhotoExtractor.extractMp4(it) }
+            val isDynamicCandidate = isVideo || mp4Bytes != null
+            val allowLiveHere = keepLive && isDynamicCandidate && liveUsed < WallLayoutEngine.MAX_WALL_LIVE_ITEMS
+            if (keepLive && isDynamicCandidate && !allowLiveHere) {
+                downgraded += 1
+            }
+
+            var liveAssetId: String? = null
+            var frameCount = 1
+            var thumbBmp: Bitmap? = null
+
+            if (allowLiveHere) {
+                val frames = if (isVideo) {
+                    extractFramesFromVideoUri(uri) {}
+                } else {
+                    extractFramesFromMp4Bytes(mp4Bytes!!) {}
+                }
+                if (frames.size > 1) {
+                    val liveId = generateAssetId()
+                    val loaded = assetStore.putDynamicFrames(liveId, frames, isCutout = false, exif = null)
+                    liveAssetId = loaded.id
+                    frameCount = loaded.frameCount
+                    thumbBmp = frames.first()
+                    liveUsed += 1
+                }
+            }
+
+            if (thumbBmp == null) {
+                thumbBmp = if (isVideo) {
+                    extractSingleFrameFromVideoUri(uri, MAX_WALL_THUMB_DIM)
+                } else {
+                    val exif = extractExifAndOrientation(uri, rawBytes)
+                    decodeStaticBitmap(uri, rawBytes, MAX_WALL_THUMB_DIM, exif.orientation)
+                }
+            }
+
+            if (thumbBmp != null) {
+                val thumbId = generateAssetId()
+                assetStore.putStaticBitmap(thumbId, thumbBmp, isCutout = false, exif = null)
+                val (lum, hue, sat) = computeImageColorMetrics(thumbBmp)
+                val dateTakenMs = queryDateTakenMs(uri, idx)
+                val aspect = (thumbBmp.width.toFloat() / thumbBmp.height.toFloat().coerceAtLeast(1f))
+                    .coerceIn(0.45f, 2.2f)
+                out.add(
+                    WallItem(
+                        id = "wall_${UUID.randomUUID().toString().take(8)}",
+                        uriString = if (isVideo) "" else uri.toString(),
+                        thumbAssetId = thumbId,
+                        liveAssetId = liveAssetId,
+                        aspectRatio = aspect,
+                        luminance = lum,
+                        hue = hue,
+                        saturation = sat,
+                        dateTakenMs = dateTakenMs,
+                        isDynamic = liveAssetId != null,
+                        frameCount = frameCount,
+                    ),
+                )
+            }
+            onProgress((idx + 1).toFloat() / chosen.size.coerceAtLeast(1))
+        }
+
+        WallImportResult(
+            items = out,
+            liveCount = liveUsed - existingLiveCount,
+            downgradedLiveCount = downgraded,
+        )
+    }
+
+    private fun computeImageColorMetrics(bmp: Bitmap): Triple<Float, Float, Float> {
+        val sample = Bitmap.createScaledBitmap(bmp, 16, 16, true)
+        val px = IntArray(256)
+        sample.getPixels(px, 0, 16, 0, 0, 16, 16)
+        if (sample !== bmp) sample.recycle()
+
+        var rSum = 0L
+        var gSum = 0L
+        var bSum = 0L
+        for (p in px) {
+            rSum += (p ushr 16) and 0xFF
+            gSum += (p ushr 8) and 0xFF
+            bSum += p and 0xFF
+        }
+        val avgR = (rSum / px.size).toInt().coerceIn(0, 255)
+        val avgG = (gSum / px.size).toInt().coerceIn(0, 255)
+        val avgB = (bSum / px.size).toInt().coerceIn(0, 255)
+        val lum = (0.299f * avgR + 0.587f * avgG + 0.114f * avgB) / 255f
+        val argb = (0xFFL shl 24) or (avgR.toLong() shl 16) or (avgG.toLong() shl 8) or avgB.toLong()
+        val hsv = ColorHarmony.rgbToHsv(argb)
+        return Triple(lum, hsv[0], hsv[1])
+    }
+
+    private fun queryDateTakenMs(uri: Uri, fallbackOrder: Int): Long {
+        val fromStore = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(
+                    android.provider.MediaStore.Images.Media.DATE_TAKEN,
+                    android.provider.MediaStore.MediaColumns.DATE_MODIFIED,
+                ),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val taken = if (!c.isNull(0)) c.getLong(0) else 0L
+                    val mod = if (!c.isNull(1)) c.getLong(1) * 1000L else 0L
+                    if (taken > 0L) taken else mod
+                } else 0L
+            }
+        }.getOrNull() ?: 0L
+        return if (fromStore > 0L) fromStore else (1_700_000_000_000L - fallbackOrder * 1000L)
     }
 
     suspend fun importTextFillPhotos(
@@ -557,6 +695,7 @@ class MediaImportService(
         private const val MAX_CARD_STATIC_DIM = 1440
         private const val MAX_CUTOUT_STATIC_DIM = 1440
         private const val MAX_TEXT_FILL_DIM = 480
+        private const val MAX_WALL_THUMB_DIM = 256
         private const val MAX_DYNAMIC_DIM = 720
         private const val MAX_DYNAMIC_FRAMES = 36
     }

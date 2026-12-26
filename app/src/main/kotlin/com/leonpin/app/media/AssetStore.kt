@@ -3,6 +3,7 @@ package com.leonpin.app.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import java.io.ByteArrayOutputStream
@@ -115,6 +116,35 @@ class AssetStore(private val context: Context) {
     }
 
     fun getAsset(assetId: String): LoadedAsset? = assets[assetId]
+
+    /**
+     * Streaming per-cell decode for 2160px export of up to 128-photo freeform walls.
+     * Caller owns and must recycle the returned Bitmap immediately after drawing.
+     */
+    fun decodeWallCellForExport(uriString: String, targetW: Int, targetH: Int): Bitmap? {
+        if (uriString.isBlank()) return null
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+        val targetLong = max(targetW, targetH).coerceIn(160, 1280)
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val srcLong = max(bounds.outWidth, bounds.outHeight)
+            if (srcLong <= 0) return null
+            var sample = 1
+            while (srcLong / (sample * 2) >= targetLong) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        }.getOrNull()
+    }
 
     fun putStaticCutoutWithRefineData(
         assetId: String,

@@ -359,6 +359,7 @@ fun CanvasStage(
 
                     // 2. Subtle empty slot outlines & selected slot/layer dashed frames
                     val dashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                    if (!currentDoc.wallMode.enabled) {
                     for (slot in resolvedGrid.slots) {
                         val left = slot.rect.left * size.width
                         val top = slot.rect.top * size.height
@@ -387,6 +388,7 @@ fun CanvasStage(
                                 style = Stroke(width = 4f),
                             )
                         }
+                    }
                     }
 
                     // 2b. Slot swap hover highlight
@@ -449,8 +451,8 @@ fun CanvasStage(
                     }
                 }
 
-                // 4. Interactive `+` buttons inside empty slots (when not in grid adjust mode)
-                if (!isGridAdjustMode) {
+                // 4. Interactive `+` buttons inside empty slots (when not in grid adjust or wall mode)
+                if (!isGridAdjustMode && !doc.wallMode.enabled) {
                     for (slot in resolvedGrid.slots) {
                         if (!doc.slotMedia.containsKey(slot.slotId)) {
                             val cxPx = (slot.rect.centerX * canvasPxW).roundToInt()
@@ -583,7 +585,7 @@ fun CanvasStage(
                 }
 
                 // 5c. Pinple-style 1-tap bottom-right "抠主体" pill when canvas has at least one filled photo
-                if (!isGridAdjustMode && slotDrag == null && selectedLayerId == null && doc.slotMedia.isNotEmpty()) {
+                if (!isGridAdjustMode && !doc.wallMode.enabled && slotDrag == null && selectedLayerId == null && doc.slotMedia.isNotEmpty()) {
                     val targetSlotId = selectedSlotId?.takeIf { doc.slotMedia.containsKey(it) }
                         ?: resolvedGrid.slots.firstOrNull { doc.slotMedia.containsKey(it.slotId) }?.slotId
                     if (targetSlotId != null) {
