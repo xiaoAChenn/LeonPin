@@ -11,6 +11,7 @@ import com.leonpin.app.export.MediaExporter
 import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.ExifInfo
 import com.leonpin.app.media.MediaImportService
+import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
@@ -493,7 +494,162 @@ class EditorViewModel(
         isPlayingAnimation = !isPlayingAnimation
     }
 
-    // ---- Media Import & Motion Choice ----
+    // ---- Media Import, Batch Slots & Motion Choice ----
+
+    fun onExternalSharedMedia(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        onBatchSlotsPicked(
+            uris = uris,
+            startSlotId = null,
+            keepLive = true,
+            isExternalShare = true,
+        )
+    }
+
+    fun onBatchSlotsPicked(
+        uris: List<Uri>,
+        startSlotId: String?,
+        keepLive: Boolean,
+        isExternalShare: Boolean = false,
+    ) {
+        if (uris.isEmpty() || busyMessage != null) return
+        showAddLayerMenu = false
+        scope.launch {
+            val baseDoc = doc
+            val plan = BatchSlotPlanner.planSlotFill(
+                doc = baseDoc,
+                selectedCount = uris.size,
+                startSlotId = startSlotId,
+                isExternalShare = isExternalShare,
+            )
+            if (plan.targetSlotIds.isEmpty()) {
+                showToast("当前模板没有可填入的网格")
+                return@launch
+            }
+
+            val chosenUris = uris.take(plan.targetSlotIds.size)
+            busyMessage = "正在解析 ${chosenUris.size} 项素材..."
+            busyProgress = 0.02f
+
+            try {
+                val dynamicCandidates = if (keepLive) {
+                    withContext(Dispatchers.IO) {
+                        chosenUris.map { uri ->
+                            runCatching { mediaImportService.probeIsDynamicOrMotionPhoto(uri) }
+                                .getOrDefault(false)
+                        }
+                    }
+                } else {
+                    List(chosenUris.size) { false }
+                }
+
+                val existingDynamic = baseDoc.dynamicMediaCount()
+                val replacingDynamic = if (plan.replacedAllSlots) {
+                    baseDoc.slotMedia.values.count { it.isDynamic }
+                } else {
+                    plan.targetSlotIds.count { slotId -> baseDoc.slotMedia[slotId]?.isDynamic == true }
+                }
+
+                val quotaPlan = BatchSlotPlanner.allocateDynamicQuota(
+                    isDynamicCandidates = dynamicCandidates,
+                    keepLiveEnabled = keepLive,
+                    existingDynamicCount = existingDynamic,
+                    replacingDynamicCount = replacingDynamic,
+                )
+
+                val total = chosenUris.size
+                val nextSlotMedia = if (plan.replacedAllSlots) {
+                    LinkedHashMap<String, SlotMedia>()
+                } else {
+                    val validIds = SplitTreeLayout.resolve(plan.splitRoot).slots.map { it.slotId }.toSet()
+                    LinkedHashMap(baseDoc.slotMedia.filterKeys { it in validIds })
+                }
+
+                var updatedDoc = baseDoc.copy(
+                    template = plan.template,
+                    splitRoot = plan.splitRoot,
+                )
+                var importedDynamicCount = 0
+                var failedCount = 0
+
+                for (i in chosenUris.indices) {
+                    val uri = chosenUris[i]
+                    val slotId = plan.targetSlotIds[i]
+                    val asDynamic = quotaPlan.keepDynamicFlags[i]
+                    val itemLabel = if (asDynamic) "提取实况" else "导入照片"
+                    busyMessage = "正在$itemLabel (${i + 1}/$total)..."
+
+                    val imported = try {
+                        withContext(Dispatchers.IO) {
+                            mediaImportService.importSlotMedia(
+                                uri = uri,
+                                preferDynamic = asDynamic,
+                                allowDynamic = asDynamic,
+                                onProgress = { p ->
+                                    scope.launch(Dispatchers.Main) {
+                                        busyProgress = (i + p) / total.toFloat()
+                                    }
+                                },
+                            )
+                        }
+                    } catch (_: Throwable) {
+                        failedCount += 1
+                        null
+                    }
+
+                    if (imported != null) {
+                        val asset = imported.asset
+                        updatedDoc = applyExifIfNeeded(updatedDoc, asset.exif)
+                        nextSlotMedia[slotId] = SlotMedia(
+                            assetId = asset.id,
+                            isDynamic = asset.isDynamic,
+                            frameCount = asset.frameCount,
+                        )
+                        if (asset.isDynamic) importedDynamicCount += 1
+                    }
+                }
+
+                val successCount = total - failedCount
+                if (successCount > 0) {
+                    assetVersion += 1
+                    updatedDoc = updatedDoc.copy(slotMedia = nextSlotMedia)
+                    commitDoc(updatedDoc)
+                    selectedSlotId = plan.targetSlotIds.firstOrNull()
+                    selectedLayerId = null
+                    if (importedDynamicCount > 0) {
+                        isPlayingAnimation = true
+                        currentFrame = 0
+                    }
+
+                    val msg = buildString {
+                        if (isExternalShare) {
+                            append("已从图库导入 $successCount 项")
+                        } else {
+                            append("已导入 $successCount 张背景")
+                        }
+                        if (importedDynamicCount > 0) append("（含 $importedDynamicCount 个动态）")
+                        if (quotaPlan.downgradedCount > 0) {
+                            append("，超 $MAX_DYNAMIC_LAYERS 个的 ${quotaPlan.downgradedCount} 项已转静态")
+                        }
+                        if (plan.skippedCount > 0) {
+                            append("，超出格数的 ${plan.skippedCount} 项已略过")
+                        }
+                        if (failedCount > 0) {
+                            append("，$failedCount 项读取失败")
+                        }
+                    }
+                    showToast(msg)
+                } else {
+                    showToast("未能读取所选素材")
+                }
+            } catch (t: Throwable) {
+                showToast("批量导入失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
+        }
+    }
 
     fun onMediaPicked(uri: Uri, target: PendingImportTarget, slotId: String? = null) {
         if (busyMessage != null) return

@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leonpin.app.media.AssetStore
+import com.leonpin.app.media.LocalGalleryRepository
 import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.app.ui.components.BottomDock
 import com.leonpin.app.ui.components.BusyOverlay
@@ -48,6 +49,7 @@ import com.leonpin.app.ui.components.CanvasStage
 import com.leonpin.app.ui.components.ExportSheetDialog
 import com.leonpin.app.ui.components.GridAdjustSubEditor
 import com.leonpin.app.ui.components.InfoDialog
+import com.leonpin.app.ui.components.LocalGallerySheet
 import com.leonpin.app.ui.components.MotionChoiceDialog
 import com.leonpin.app.ui.components.PhotoCardSubEditor
 import com.leonpin.app.ui.components.StickerSubEditor
@@ -55,34 +57,76 @@ import com.leonpin.app.ui.components.TextSubEditor
 import com.leonpin.app.ui.components.ToastBanner
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.app.ui.theme.LeonPinLogo
+import com.leonpin.core.layout.MAX_BATCH_SLOTS
+
+private data class GalleryPickerRequest(
+    val target: PendingImportTarget,
+    val slotId: String? = null,
+    val allowMultiSelect: Boolean = false,
+)
 
 @Composable
 fun EditorScreen(
     state: EditorViewModel,
     compositor: CanvasCompositor,
     assetStore: AssetStore,
+    galleryRepository: LocalGalleryRepository,
 ) {
-    var pendingPickTarget by remember { mutableStateOf<PendingImportTarget?>(null) }
-    var pendingPickSlotId by remember { mutableStateOf<String?>(null) }
+    var galleryRequest by remember { mutableStateOf<GalleryPickerRequest?>(null) }
+    var systemPickRequest by remember { mutableStateOf<GalleryPickerRequest?>(null) }
+    var systemPickKeepLive by remember { mutableStateOf(true) }
 
-    val mediaPicker = rememberLauncherForActivityResult(
+    val singleSystemPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
-        val target = pendingPickTarget
-        val slotId = pendingPickSlotId
-        pendingPickTarget = null
-        pendingPickSlotId = null
-        if (uri != null && target != null) {
-            state.onMediaPicked(uri = uri, target = target, slotId = slotId)
+        val req = systemPickRequest
+        systemPickRequest = null
+        if (uri != null && req != null) {
+            state.onMediaPicked(uri = uri, target = req.target, slotId = req.slotId)
         }
     }
 
-    fun launchPicker(target: PendingImportTarget, slotId: String? = null) {
-        pendingPickTarget = target
-        pendingPickSlotId = slotId
-        mediaPicker.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+    val multiSystemPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(MAX_BATCH_SLOTS),
+    ) { uris ->
+        val req = systemPickRequest
+        val keepLive = systemPickKeepLive
+        systemPickRequest = null
+        if (uris.isNotEmpty() && req != null) {
+            if (req.target == PendingImportTarget.SLOT) {
+                state.onBatchSlotsPicked(
+                    uris = uris,
+                    startSlotId = req.slotId,
+                    keepLive = keepLive,
+                )
+            } else {
+                state.onMediaPicked(uri = uris.first(), target = req.target, slotId = req.slotId)
+            }
+        }
+    }
+
+    fun launchGallery(
+        target: PendingImportTarget,
+        slotId: String? = null,
+        allowMultiSelect: Boolean = false,
+    ) {
+        galleryRequest = GalleryPickerRequest(
+            target = target,
+            slotId = slotId,
+            allowMultiSelect = allowMultiSelect,
         )
+    }
+
+    fun launchSystemFallback(req: GalleryPickerRequest, keepLive: Boolean) {
+        galleryRequest = null
+        systemPickRequest = req
+        systemPickKeepLive = keepLive
+        val mediaReq = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+        if (req.allowMultiSelect) {
+            multiSystemPicker.launch(mediaReq)
+        } else {
+            singleSystemPicker.launch(mediaReq)
+        }
     }
 
     Box(
@@ -114,9 +158,21 @@ fun EditorScreen(
                 selectedLayerId = state.selectedLayerId,
                 selectedSlotId = state.selectedSlotId,
                 isGridAdjustMode = state.isGridAdjustMode,
-                onTapEmptySlot = { slotId -> launchPicker(PendingImportTarget.SLOT, slotId) },
+                onTapEmptySlot = { slotId ->
+                    launchGallery(
+                        target = PendingImportTarget.SLOT,
+                        slotId = slotId,
+                        allowMultiSelect = true,
+                    )
+                },
                 onSelectSlot = { slotId -> state.selectSlot(slotId) },
-                onReplaceSlot = { slotId -> launchPicker(PendingImportTarget.SLOT, slotId) },
+                onReplaceSlot = { slotId ->
+                    launchGallery(
+                        target = PendingImportTarget.SLOT,
+                        slotId = slotId,
+                        allowMultiSelect = false,
+                    )
+                },
                 onResetSlotCrop = { slotId -> state.resetSlotCrop(slotId) },
                 onClearSlot = { slotId -> state.clearSlot(slotId) },
                 onUpdateSlotTransform = { slotId, px, py, zoom ->
@@ -148,7 +204,16 @@ fun EditorScreen(
                 else -> BottomDock(
                     state = state,
                     assetStore = assetStore,
-                    onRequestMediaPick = { target -> launchPicker(target) },
+                    onRequestMediaPick = { target ->
+                        launchGallery(target = target, allowMultiSelect = false)
+                    },
+                    onRequestBatchSlots = {
+                        launchGallery(
+                            target = PendingImportTarget.SLOT,
+                            slotId = null,
+                            allowMultiSelect = true,
+                        )
+                    },
                 )
             }
         }
@@ -180,6 +245,46 @@ fun EditorScreen(
                 onDismiss = { state.dismissMotionChoice() },
             )
             else -> Unit
+        }
+
+        // In-app native MediaStore gallery sheet
+        val activeGallery = galleryRequest
+        if (activeGallery != null) {
+            val hint = when {
+                activeGallery.allowMultiSelect -> "可多选 1~$MAX_BATCH_SLOTS 张，按序号自动填入拼图网格"
+                activeGallery.target == PendingImportTarget.CUTOUT_STICKER -> "单选 1 张主体照片，将自动离线抠图"
+                activeGallery.target == PendingImportTarget.PHOTO_CARD_PLAYER -> "单选 1 张照片生成播放器浮窗卡片"
+                activeGallery.target == PendingImportTarget.PHOTO_CARD_RAW -> "单选 1 张原片叠拼到画布"
+                else -> "单选 1 张照片替换当前格子"
+            }
+            LocalGallerySheet(
+                repository = galleryRepository,
+                allowMultiSelect = activeGallery.allowMultiSelect,
+                maxSelection = MAX_BATCH_SLOTS,
+                headerHint = hint,
+                onConfirm = { uris, keepLive ->
+                    galleryRequest = null
+                    if (activeGallery.target == PendingImportTarget.SLOT && activeGallery.allowMultiSelect) {
+                        state.onBatchSlotsPicked(
+                            uris = uris,
+                            startSlotId = activeGallery.slotId,
+                            keepLive = keepLive,
+                        )
+                    } else {
+                        uris.firstOrNull()?.let { uri ->
+                            state.onMediaPicked(
+                                uri = uri,
+                                target = activeGallery.target,
+                                slotId = activeGallery.slotId,
+                            )
+                        }
+                    }
+                },
+                onFallbackSystemPicker = { keepLive ->
+                    launchSystemFallback(activeGallery, keepLive)
+                },
+                onDismiss = { galleryRequest = null },
+            )
         }
 
         // Translucent busy pill overlay during offline ONNX cutout / media extraction

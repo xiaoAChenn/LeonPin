@@ -89,6 +89,7 @@ fun BottomDock(
     state: EditorViewModel,
     assetStore: AssetStore,
     onRequestMediaPick: (PendingImportTarget) -> Unit,
+    onRequestBatchSlots: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -109,6 +110,7 @@ fun BottomDock(
                     state = state,
                     assetStore = assetStore,
                     onRequestMediaPick = onRequestMediaPick,
+                    onRequestBatchSlots = onRequestBatchSlots,
                 )
                 MainTab.STYLE -> StyleTabContent(state = state)
             }
@@ -158,10 +160,11 @@ private fun CollageTabContent(
     state: EditorViewModel,
     assetStore: AssetStore,
     onRequestMediaPick: (PendingImportTarget) -> Unit,
+    onRequestBatchSlots: () -> Unit,
 ) {
     val doc = state.doc
 
-    // Row 1: 9 template miniatures + 网格调整 button
+    // Row 1: 9 template miniatures + 批量选图 + 网格调整 buttons
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -182,10 +185,40 @@ private fun CollageTabContent(
             }
         }
 
+        // Batch gallery pick action button
+        Surface(
+            modifier = Modifier
+                .size(width = 56.dp, height = 54.dp)
+                .clickable(onClick = onRequestBatchSlots),
+            shape = RoundedCornerShape(12.dp),
+            color = LeonPinColors.Primary,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = "批量选图",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "批量选图",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(6.dp))
+
         // Grid Adjust action button
         Surface(
             modifier = Modifier
-                .size(width = 58.dp, height = 54.dp)
+                .size(width = 56.dp, height = 54.dp)
                 .clickable { state.enterGridAdjust() },
             shape = RoundedCornerShape(12.dp),
             color = LeonPinColors.PrimarySoft,
