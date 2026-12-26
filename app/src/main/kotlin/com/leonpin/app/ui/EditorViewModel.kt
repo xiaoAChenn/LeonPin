@@ -1262,7 +1262,8 @@ class EditorViewModel(
                             },
                         )
                         PendingImportTarget.PHOTO_CARD_RAW,
-                        PendingImportTarget.PHOTO_CARD_PLAYER -> mediaImportService.importPhotoCard(
+                        PendingImportTarget.PHOTO_CARD_PLAYER,
+                        PendingImportTarget.TEXT_FILL_PHOTOS -> mediaImportService.importPhotoCard(
                             uri = uri,
                             preferDynamic = preferDynamic,
                             allowDynamic = allowDynamic,
@@ -1343,6 +1344,8 @@ class EditorViewModel(
                         selectedLayerId = card.id
                         selectedSlotId = null
                     }
+
+                    PendingImportTarget.TEXT_FILL_PHOTOS -> Unit
                 }
 
                 if (asset.isDynamic) {
