@@ -59,15 +59,19 @@ import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
+import com.leonpin.core.model.PhotoFillLayout
 import com.leonpin.core.model.SplitAxis
 import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.StickerEffectType
 import com.leonpin.core.model.TemplatePreset
 import com.leonpin.core.model.TextAlignMode
+import com.leonpin.core.model.TextFillMode
 import com.leonpin.core.model.TextFontStyle
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextMotionEffect
 import com.leonpin.core.model.TextPathMode
+import com.leonpin.core.model.TextVisualStyle
+import com.leonpin.core.text.ColorHarmony
 import kotlin.math.roundToInt
 
 private val CURATED_TEXT_COLORS = listOf(
@@ -279,13 +283,23 @@ private enum class TextEditorTab(val label: String) {
     EFFECT("效果"),
 }
 
+private enum class TextEffectSubTab(val label: String) {
+    STYLE("样式"),
+    MOTION("动效"),
+}
+
 @Composable
-fun TextSubEditor(state: EditorViewModel) {
+fun TextSubEditor(
+    state: EditorViewModel,
+    onRequestEyedropper: () -> Unit,
+    onRequestTextFillPhotos: () -> Unit,
+) {
     val layer = state.selectedLayer() as? TextLayer ?: run {
         state.confirmSubEditor()
         return
     }
     var activeTab by remember { mutableStateOf(TextEditorTab.FONT) }
+    var effectSubTab by remember { mutableStateOf(TextEffectSubTab.STYLE) }
 
     SubEditorCard(
         title = "编辑文字",
@@ -296,7 +310,7 @@ fun TextSubEditor(state: EditorViewModel) {
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(
                 value = layer.text,
@@ -354,76 +368,265 @@ fun TextSubEditor(state: EditorViewModel) {
                         label = "字号",
                         valueText = "${layer.fontSizeSp.roundToInt()}",
                         value = layer.fontSizeSp,
-                        valueRange = 16f..72f,
+                        valueRange = 16f..96f,
                         onValueChange = { v ->
                             state.updateLayerLive(layer.id) { (it as TextLayer).copy(fontSizeSp = v) }
+                        },
+                    )
+                    CompactSliderRow(
+                        label = "字距",
+                        valueText = "${(layer.letterSpacingRatio * 100f).roundToInt()}",
+                        value = layer.letterSpacingRatio,
+                        valueRange = 0f..0.35f,
+                        onValueChange = { v ->
+                            state.updateLayerLive(layer.id) { (it as TextLayer).copy(letterSpacingRatio = v) }
                         },
                     )
                 }
 
                 TextEditorTab.LAYOUT -> {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TextPathMode.entries.forEach { mode ->
+                            PillOption(
+                                label = mode.label,
+                                selected = layer.pathMode == mode,
+                                onClick = {
+                                    state.updateLayerLive(layer.id) { (it as TextLayer).copy(pathMode = mode) }
+                                    if (mode == TextPathMode.FREEHAND_PATH) {
+                                        state.startFreehandPathDraw()
+                                    } else {
+                                        state.stopFreehandPathDraw()
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    when (layer.pathMode) {
+                        TextPathMode.STRAIGHT -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextAlignMode.entries.forEach { align ->
+                                    PillOption(
+                                        label = align.label,
+                                        selected = layer.align == align,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) { (it as TextLayer).copy(align = align) }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        TextPathMode.CIRCULAR_ARC -> {
+                            CompactSliderRow(
+                                label = "弧度",
+                                valueText = "${layer.arcSweepDeg.roundToInt()}°",
+                                value = layer.arcSweepDeg,
+                                valueRange = 60f..355f,
+                                onValueChange = { v ->
+                                    state.updateLayerLive(layer.id) { (it as TextLayer).copy(arcSweepDeg = v) }
+                                },
+                            )
+                            CompactSliderRow(
+                                label = "半径",
+                                valueText = "${(layer.arcRadiusRatio * 100f).roundToInt()}%",
+                                value = layer.arcRadiusRatio,
+                                valueRange = 0.14f..0.44f,
+                                onValueChange = { v ->
+                                    state.updateLayerLive(layer.id) { (it as TextLayer).copy(arcRadiusRatio = v) }
+                                },
+                            )
+                        }
+                        TextPathMode.FREEHAND_PATH -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PillOption(
+                                    label = if (state.isFreehandDrawingActive) "正在手绘轨迹..." else "开始手绘轨迹",
+                                    selected = state.isFreehandDrawingActive,
+                                    onClick = {
+                                        if (state.isFreehandDrawingActive) {
+                                            state.stopFreehandPathDraw()
+                                        } else {
+                                            state.startFreehandPathDraw()
+                                        }
+                                    },
+                                )
+                                if (layer.freehandPoints.isNotEmpty()) {
+                                    PillOption(
+                                        label = "清空轨迹",
+                                        selected = false,
+                                        onClick = { state.clearFreehandPath() },
+                                    )
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+
+                TextEditorTab.COLOR -> {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TextPathMode.entries.forEach { mode ->
+                            TextFillMode.entries.forEach { mode ->
                                 PillOption(
                                     label = mode.label,
-                                    selected = layer.pathMode == mode,
+                                    selected = layer.fillMode == mode,
                                     onClick = {
-                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(pathMode = mode) }
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(fillMode = mode) }
                                     },
                                 )
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TextAlignMode.entries.forEach { align ->
+                        if (layer.fillMode == TextFillMode.SOLID) {
+                            PillOption(
+                                label = if (state.isEyedropperActive) "吸管中" else "吸管取色",
+                                selected = state.isEyedropperActive,
+                                onClick = {
+                                    if (state.isEyedropperActive) state.stopEyedropper() else onRequestEyedropper()
+                                },
+                            )
+                        }
+                    }
+
+                    when (layer.fillMode) {
+                        TextFillMode.SOLID -> {
+                            val harmony = state.eyedropperPalette
+                            if (harmony != null) {
+                                val labels = listOf("精准", "柔和", "深邃", "撞色")
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    harmony.allColors().forEachIndexed { idx, argb ->
+                                        val selected = layer.textColorArgb == argb
+                                        Surface(
+                                            modifier = Modifier.clickable {
+                                                state.updateLayerLive(layer.id) { (it as TextLayer).copy(textColorArgb = argb) }
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = LeonPinColors.SurfacePure,
+                                            border = BorderStroke(
+                                                if (selected) 2.dp else 1.dp,
+                                                if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+                                            ),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(argb))
+                                                        .border(0.8.dp, LeonPinColors.Border, CircleShape),
+                                                )
+                                                Text(
+                                                    text = "${labels[idx]} ${ColorHarmony.formatHex(argb)}",
+                                                    fontSize = 10.sp,
+                                                    color = LeonPinColors.Ink,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ColorSwatchRow(
+                                colors = CURATED_TEXT_COLORS,
+                                selectedArgb = layer.textColorArgb,
+                                allowNone = false,
+                                onSelect = { argb ->
+                                    if (argb != null) {
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(textColorArgb = argb) }
+                                    }
+                                },
+                            )
+                        }
+
+                        TextFillMode.GRADIENT -> {
+                            ColorSwatchRow(
+                                colors = CURATED_TEXT_COLORS,
+                                selectedArgb = layer.textColorArgb,
+                                allowNone = false,
+                                onSelect = { argb ->
+                                    if (argb != null) {
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(textColorArgb = argb) }
+                                    }
+                                },
+                            )
+                            ColorSwatchRow(
+                                colors = CURATED_TEXT_COLORS.reversed(),
+                                selectedArgb = layer.gradientEndColorArgb,
+                                allowNone = false,
+                                onSelect = { argb ->
+                                    if (argb != null) {
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(gradientEndColorArgb = argb) }
+                                    }
+                                },
+                            )
+                            CompactSliderRow(
+                                label = "渐变角",
+                                valueText = "${layer.gradientAngleDeg.roundToInt()}°",
+                                value = layer.gradientAngleDeg,
+                                valueRange = 0f..360f,
+                                onValueChange = { v ->
+                                    state.updateLayerLive(layer.id) { (it as TextLayer).copy(gradientAngleDeg = v) }
+                                },
+                            )
+                        }
+
+                        TextFillMode.PHOTO_FILL -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 PillOption(
-                                    label = align.label.take(1),
-                                    selected = layer.align == align,
-                                    onClick = {
-                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(align = align) }
-                                    },
+                                    label = if (layer.fillPhotoAssetIds.isEmpty()) "选图填入文字(1~36)" else "重选(${layer.fillPhotoAssetIds.size}/36)",
+                                    selected = true,
+                                    onClick = onRequestTextFillPhotos,
                                 )
+                                PhotoFillLayout.entries.forEach { fl ->
+                                    PillOption(
+                                        label = fl.label,
+                                        selected = layer.fillPhotoLayout == fl,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) { (it as TextLayer).copy(fillPhotoLayout = fl) }
+                                        },
+                                    )
+                                }
+                                if (layer.fillPhotoAssetIds.size > 1) {
+                                    PillOption(
+                                        label = "洗牌",
+                                        selected = false,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) {
+                                                val cur = it as TextLayer
+                                                cur.copy(fillPhotoSeed = cur.fillPhotoSeed + 1)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
-
-                    if (layer.pathMode == TextPathMode.CIRCULAR_ARC) {
-                        CompactSliderRow(
-                            label = "弧度",
-                            valueText = "${layer.arcSweepDeg.roundToInt()}°",
-                            value = layer.arcSweepDeg,
-                            valueRange = 60f..355f,
-                            onValueChange = { v ->
-                                state.updateLayerLive(layer.id) { (it as TextLayer).copy(arcSweepDeg = v) }
-                            },
-                        )
-                        CompactSliderRow(
-                            label = "半径",
-                            valueText = "${(layer.arcRadiusRatio * 100f).roundToInt()}%",
-                            value = layer.arcRadiusRatio,
-                            valueRange = 0.14f..0.44f,
-                            onValueChange = { v ->
-                                state.updateLayerLive(layer.id) { (it as TextLayer).copy(arcRadiusRatio = v) }
-                            },
-                        )
-                    }
-                }
-
-                TextEditorTab.COLOR -> {
-                    ColorSwatchRow(
-                        colors = CURATED_TEXT_COLORS,
-                        selectedArgb = layer.textColorArgb,
-                        allowNone = false,
-                        onSelect = { argb ->
-                            if (argb != null) {
-                                state.updateLayerLive(layer.id) { (it as TextLayer).copy(textColorArgb = argb) }
-                            }
-                        },
-                    )
                 }
 
                 TextEditorTab.BG -> {
@@ -438,32 +641,76 @@ fun TextSubEditor(state: EditorViewModel) {
                 }
 
                 TextEditorTab.EFFECT -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        TextMotionEffect.entries.forEach { effect ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextEffectSubTab.entries.forEach { sub ->
                             PillOption(
-                                label = effect.label,
-                                selected = layer.motionEffect == effect,
-                                onClick = {
-                                    state.updateLayerLive(layer.id) { (it as TextLayer).copy(motionEffect = effect) }
-                                },
+                                label = sub.label,
+                                selected = effectSubTab == sub,
+                                onClick = { effectSubTab = sub },
                             )
                         }
                     }
-                    if (layer.motionEffect != TextMotionEffect.NONE) {
-                        CompactSliderRow(
-                            label = "动效强度",
-                            valueText = "${(layer.motionIntensity * 100f).roundToInt()}%",
-                            value = layer.motionIntensity,
-                            valueRange = 0.1f..1.0f,
-                            onValueChange = { v ->
-                                state.updateLayerLive(layer.id) { (it as TextLayer).copy(motionIntensity = v) }
-                            },
-                        )
+
+                    when (effectSubTab) {
+                        TextEffectSubTab.STYLE -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TextVisualStyle.entries.forEach { style ->
+                                    PillOption(
+                                        label = style.label,
+                                        selected = layer.visualStyle == style,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) { (it as TextLayer).copy(visualStyle = style) }
+                                        },
+                                    )
+                                }
+                            }
+                            if (layer.visualStyle != TextVisualStyle.NONE) {
+                                CompactSliderRow(
+                                    label = "样式强度",
+                                    valueText = "${(layer.visualStyleIntensity * 100f).roundToInt()}%",
+                                    value = layer.visualStyleIntensity,
+                                    valueRange = 0.1f..1.0f,
+                                    onValueChange = { v ->
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(visualStyleIntensity = v) }
+                                    },
+                                )
+                            }
+                        }
+
+                        TextEffectSubTab.MOTION -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TextMotionEffect.entries.forEach { effect ->
+                                    PillOption(
+                                        label = effect.label,
+                                        selected = layer.motionEffect == effect,
+                                        onClick = {
+                                            state.updateLayerLive(layer.id) { (it as TextLayer).copy(motionEffect = effect) }
+                                        },
+                                    )
+                                }
+                            }
+                            if (layer.motionEffect != TextMotionEffect.NONE) {
+                                CompactSliderRow(
+                                    label = "动效强度",
+                                    valueText = "${(layer.motionIntensity * 100f).roundToInt()}%",
+                                    value = layer.motionIntensity,
+                                    valueRange = 0.1f..1.0f,
+                                    onValueChange = { v ->
+                                        state.updateLayerLive(layer.id) { (it as TextLayer).copy(motionIntensity = v) }
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }

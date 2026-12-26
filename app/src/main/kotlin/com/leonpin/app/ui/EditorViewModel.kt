@@ -19,6 +19,7 @@ import com.leonpin.app.media.DynamicCutoutRefineData
 import com.leonpin.app.media.ExifInfo
 import com.leonpin.app.media.LoadedAsset
 import com.leonpin.app.media.MediaImportService
+import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.core.cutout.TemporalMaskStabilizer
 import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
@@ -29,6 +30,7 @@ import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.ExifWatermarkConfig
 import com.leonpin.core.model.LayerItem
 import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
+import com.leonpin.core.model.NormalizedPoint
 import com.leonpin.core.model.PaperBackground
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
@@ -38,8 +40,13 @@ import com.leonpin.core.model.SplitAxis
 import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
 import com.leonpin.core.model.TemplatePreset
+import com.leonpin.core.model.TextFillMode
 import com.leonpin.core.model.TextLayer
+import com.leonpin.core.model.TextPathMode
 import com.leonpin.core.model.UndoStack
+import com.leonpin.core.text.ColorHarmony
+import com.leonpin.core.text.FreehandPathSmoother
+import com.leonpin.core.text.HarmonyPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,6 +90,7 @@ enum class PendingImportTarget {
     CUTOUT_STICKER,
     PHOTO_CARD_RAW,
     PHOTO_CARD_PLAYER,
+    TEXT_FILL_PHOTOS,
 }
 
 data class PendingMotionChoice(
@@ -161,6 +169,18 @@ class EditorViewModel(
         private set
 
     var pendingPhotoCardAsset by mutableStateOf<LoadedAsset?>(null)
+        private set
+
+    var isEyedropperActive by mutableStateOf(false)
+        private set
+
+    var eyedropperNormPos by mutableStateOf(NormalizedPoint(0.5f, 0.5f))
+        private set
+
+    var eyedropperPalette by mutableStateOf<HarmonyPalette?>(null)
+        private set
+
+    var isFreehandDrawingActive by mutableStateOf(false)
         private set
 
     var showAddLayerMenu by mutableStateOf(false)
@@ -683,6 +703,8 @@ class EditorViewModel(
     }
 
     fun cancelSubEditor() {
+        isEyedropperActive = false
+        isFreehandDrawingActive = false
         subEditorSnapshot?.let { snapshot ->
             doc = snapshot
         }
@@ -691,12 +713,109 @@ class EditorViewModel(
     }
 
     fun confirmSubEditor() {
+        isEyedropperActive = false
+        isFreehandDrawingActive = false
         val baseline = subEditorSnapshot
         subEditorSnapshot = null
         activeSubEditor = SubEditorMode.NONE
         if (baseline != null && doc != baseline) {
             undoStack.push(doc)
             canUndo = undoStack.canUndo
+        }
+    }
+
+    // ---- Phase 2 Text Interactive Modes (Eyedropper, Freehand Path, Photo Fill) ----
+
+    fun startEyedropper(compositor: CanvasCompositor) {
+        isFreehandDrawingActive = false
+        isEyedropperActive = true
+        sampleEyedropperAt(eyedropperNormPos.x, eyedropperNormPos.y, compositor)
+    }
+
+    fun sampleEyedropperAt(nx: Float, ny: Float, compositor: CanvasCompositor) {
+        val clampedX = nx.coerceIn(0.02f, 0.98f)
+        val clampedY = ny.coerceIn(0.02f, 0.98f)
+        eyedropperNormPos = NormalizedPoint(clampedX, clampedY)
+        val sampled = compositor.sampleCanvasColorAt(
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = currentFrame,
+            totalFrames = effectiveTotalFrames(),
+            nx = clampedX,
+            ny = clampedY,
+        )
+        val palette = ColorHarmony.buildHarmonyPalette(sampled)
+        eyedropperPalette = palette
+        val layerId = selectedLayerId ?: return
+        updateLayerLive(layerId) { layer ->
+            if (layer is TextLayer) layer.copy(fillMode = TextFillMode.SOLID, textColorArgb = palette.exactArgb) else layer
+        }
+    }
+
+    fun stopEyedropper() {
+        isEyedropperActive = false
+    }
+
+    fun startFreehandPathDraw() {
+        isEyedropperActive = false
+        isFreehandDrawingActive = true
+        val layerId = selectedLayerId ?: return
+        updateLayerLive(layerId) { layer ->
+            if (layer is TextLayer) layer.copy(pathMode = TextPathMode.FREEHAND_PATH) else layer
+        }
+    }
+
+    fun updateFreehandPathLive(rawPoints: List<NormalizedPoint>) {
+        val layerId = selectedLayerId ?: return
+        val smoothed = FreehandPathSmoother.smooth(rawPoints)
+        updateLayerLive(layerId) { layer ->
+            if (layer is TextLayer) layer.copy(pathMode = TextPathMode.FREEHAND_PATH, freehandPoints = smoothed) else layer
+        }
+    }
+
+    fun clearFreehandPath() {
+        val layerId = selectedLayerId ?: return
+        updateLayerLive(layerId) { layer ->
+            if (layer is TextLayer) layer.copy(freehandPoints = emptyList()) else layer
+        }
+    }
+
+    fun stopFreehandPathDraw() {
+        isFreehandDrawingActive = false
+    }
+
+    fun onTextFillPhotosPicked(uris: List<Uri>) {
+        val layerId = selectedLayerId ?: return
+        if (uris.isEmpty() || busyMessage != null) return
+        scope.launch {
+            busyMessage = "正在装填 ${uris.size} 张笔画照片..."
+            busyProgress = 0.05f
+            try {
+                val ids = withContext(Dispatchers.IO) {
+                    mediaImportService.importTextFillPhotos(uris) { p ->
+                        scope.launch(Dispatchers.Main) {
+                            busyProgress = 0.05f + p * 0.90f
+                        }
+                    }
+                }
+                if (ids.isNotEmpty()) {
+                    assetVersion += 1
+                    updateLayerLive(layerId) { layer ->
+                        if (layer is TextLayer) {
+                            layer.copy(
+                                fillMode = TextFillMode.PHOTO_FILL,
+                                fillPhotoAssetIds = ids,
+                            )
+                        } else layer
+                    }
+                    showToast("已将 ${ids.size} 张照片填入文字笔画")
+                }
+            } catch (t: Throwable) {
+                showToast("文字填图导入失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
         }
     }
 

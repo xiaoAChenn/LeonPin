@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
@@ -47,6 +48,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -68,10 +70,12 @@ import com.leonpin.core.layout.SplitTreeLayout
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.LayerItem
+import com.leonpin.core.model.NormalizedPoint
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
 import com.leonpin.core.model.SplitAxis
 import com.leonpin.core.model.TextLayer
+import com.leonpin.core.text.ColorHarmony
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -97,6 +101,15 @@ fun CanvasStage(
     selectedLayerId: String?,
     selectedSlotId: String?,
     isGridAdjustMode: Boolean,
+    isEyedropperActive: Boolean = false,
+    eyedropperPos: NormalizedPoint = NormalizedPoint(0.5f, 0.5f),
+    eyedropperColorArgb: Long? = null,
+    onSampleEyedropper: (Float, Float) -> Unit = { _, _ -> },
+    onFinishEyedropper: () -> Unit = {},
+    isFreehandDrawingActive: Boolean = false,
+    onUpdateFreehandPath: (List<NormalizedPoint>) -> Unit = {},
+    onClearFreehandPath: () -> Unit = {},
+    onFinishFreehandPath: () -> Unit = {},
     onTapEmptySlot: (String) -> Unit,
     onSelectSlot: (String) -> Unit,
     onReplaceSlot: (String) -> Unit,
@@ -738,6 +751,205 @@ fun CanvasStage(
                                 canvasPxW = canvasPxW,
                                 canvasPxH = canvasPxH,
                             )
+                        }
+                    }
+                }
+
+                // 8. Phase 2 Canvas Eyedropper overlay
+                if (isEyedropperActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(canvasPxW, canvasPxH) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    onSampleEyedropper(
+                                        (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                        (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                    )
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) break
+                                        onSampleEyedropper(
+                                            (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                            (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                        )
+                                        change.consume()
+                                    }
+                                }
+                            },
+                    ) {
+                        val px = (eyedropperPos.x * canvasPxW).roundToInt()
+                        val py = (eyedropperPos.y * canvasPxH).roundToInt()
+                        val sampleColor = Color(eyedropperColorArgb ?: 0xFFE69D25L)
+                        val hexText = ColorHarmony.formatHex(eyedropperColorArgb ?: 0xFFE69D25L)
+                        val loupePx = with(density) { 44.dp.roundToPx() }
+
+                        Column(
+                            modifier = Modifier.offset {
+                                IntOffset(
+                                    (px - loupePx / 2).coerceIn(8, (canvasPxW - loupePx - 8).roundToInt().coerceAtLeast(8)),
+                                    (py - loupePx - 28).coerceIn(8, (canvasPxH - loupePx - 36).roundToInt().coerceAtLeast(8)),
+                                )
+                            },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(sampleColor)
+                                    .border(3.dp, Color.White, CircleShape)
+                                    .border(1.dp, Color(0x55000000), CircleShape),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xCC1E2621),
+                            ) {
+                                Text(
+                                    text = hexText,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp)
+                                .clickable(onClick = onFinishEyedropper),
+                            shape = RoundedCornerShape(50),
+                            color = LeonPinColors.Primary,
+                            shadowElevation = 4.dp,
+                            border = BorderStroke(1.dp, Color.White),
+                        ) {
+                            Text(
+                                text = "拖动取色 · 点此完成",
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+
+                // 9. Phase 2 Freehand Text Path Drawing overlay
+                if (isFreehandDrawingActive) {
+                    var draftPoints by remember { mutableStateOf<List<NormalizedPoint>>(emptyList()) }
+                    val activeTextLayer = doc.layers.firstOrNull { it.id == selectedLayerId } as? TextLayer
+                    val previewPts = if (draftPoints.size >= 2) draftPoints else activeTextLayer?.freehandPoints.orEmpty()
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(canvasPxW, canvasPxH) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    val stroke = mutableListOf(
+                                        NormalizedPoint(
+                                            (down.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                            (down.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                        ),
+                                    )
+                                    draftPoints = stroke.toList()
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) break
+                                        val pt = NormalizedPoint(
+                                            (change.position.x / canvasPxW).coerceIn(0.02f, 0.98f),
+                                            (change.position.y / canvasPxH).coerceIn(0.02f, 0.98f),
+                                        )
+                                        val last = stroke.last()
+                                        if (hypot(pt.x - last.x, pt.y - last.y) >= 0.012f) {
+                                            stroke.add(pt)
+                                            draftPoints = stroke.toList()
+                                            if (stroke.size >= 2) {
+                                                onUpdateFreehandPath(stroke.toList())
+                                            }
+                                        }
+                                        change.consume()
+                                    }
+                                    if (stroke.size >= 2) {
+                                        onUpdateFreehandPath(stroke.toList())
+                                    }
+                                }
+                            },
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            if (previewPts.size >= 2) {
+                                val guide = Path().apply {
+                                    moveTo(previewPts.first().x * size.width, previewPts.first().y * size.height)
+                                    for (i in 1 until previewPts.size) {
+                                        lineTo(previewPts[i].x * size.width, previewPts[i].y * size.height)
+                                    }
+                                }
+                                drawPath(
+                                    path = guide,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    style = Stroke(
+                                        width = 4f,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f),
+                                    ),
+                                )
+                                drawCircle(
+                                    color = LeonPinColors.Primary,
+                                    radius = 8f,
+                                    center = Offset(previewPts.first().x * size.width, previewPts.first().y * size.height),
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 7f,
+                                    center = Offset(previewPts.last().x * size.width, previewPts.last().y * size.height),
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier.clickable {
+                                    draftPoints = emptyList()
+                                    onClearFreehandPath()
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xCC1E2621),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                            ) {
+                                Text(
+                                    text = "重画",
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Surface(
+                                modifier = Modifier.clickable(onClick = onFinishFreehandPath),
+                                shape = RoundedCornerShape(50),
+                                color = LeonPinColors.Primary,
+                                border = BorderStroke(1.dp, Color.White),
+                            ) {
+                                Text(
+                                    text = "在画布划曲线 · 完成",
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }

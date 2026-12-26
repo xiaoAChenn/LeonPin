@@ -130,9 +130,39 @@ enum class PhotoCardStyle(val label: String) {
     NOW_PLAYING("播放器"),
 }
 
+data class NormalizedPoint(
+    val x: Float,
+    val y: Float,
+)
+
 enum class TextPathMode(val label: String) {
-    STRAIGHT("直线"),
-    CIRCULAR_ARC("环形"),
+    STRAIGHT("横排"),
+    VERTICAL("竖排"),
+    CIRCULAR_ARC("弧形"),
+    WAVE("波浪"),
+    FREEHAND_PATH("轨迹"),
+}
+
+enum class TextFillMode(val label: String) {
+    SOLID("纯色"),
+    GRADIENT("渐变"),
+    PHOTO_FILL("填图"),
+}
+
+enum class PhotoFillLayout(val label: String) {
+    GRID("规整"),
+    STAGGERED("错落"),
+}
+
+enum class TextVisualStyle(val label: String) {
+    NONE("无效果"),
+    STROKE("描边"),
+    OUTLINE("空心"),
+    SHADOW("阴影"),
+    SEE_THROUGH("透图"),
+    INK_STAMP("油墨印"),
+    CHROMATIC_GLOW("色散光"),
+    BRIGHT_GLOW("亮光"),
 }
 
 enum class TextFontStyle(val label: String) {
@@ -151,6 +181,9 @@ enum class TextAlignMode(val label: String) {
 
 enum class TextMotionEffect(val label: String) {
     NONE("无"),
+    FADE_IN("渐显"),
+    BOUNCE("弹动"),
+    WEIGHT_WAVE("字重波"),
     BREATHE("呼吸"),
     SWAY("轻摆"),
     GLOW("浮光"),
@@ -217,12 +250,22 @@ data class TextLayer(
     val text: String,
     val fontStyle: TextFontStyle = TextFontStyle.SANS,
     val fontSizeSp: Float = 36f,
+    val letterSpacingRatio: Float = 0f,
     val align: TextAlignMode = TextAlignMode.CENTER,
     val textColorArgb: Long = 0xFF1F2722,
+    val fillMode: TextFillMode = TextFillMode.SOLID,
+    val gradientEndColorArgb: Long = 0xFFE8C547,
+    val gradientAngleDeg: Float = 0f,
+    val fillPhotoAssetIds: List<String> = emptyList(),
+    val fillPhotoLayout: PhotoFillLayout = PhotoFillLayout.GRID,
+    val fillPhotoSeed: Int = 0,
     val bgColorArgb: Long? = null,
     val pathMode: TextPathMode = TextPathMode.STRAIGHT,
     val arcSweepDeg: Float = 240f,
     val arcRadiusRatio: Float = 0.28f,
+    val freehandPoints: List<NormalizedPoint> = emptyList(),
+    val visualStyle: TextVisualStyle = TextVisualStyle.NONE,
+    val visualStyleIntensity: Float = 0.55f,
     val motionEffect: TextMotionEffect = TextMotionEffect.NONE,
     val motionIntensity: Float = 0.5f,
     override val x: Float = 0.5f,

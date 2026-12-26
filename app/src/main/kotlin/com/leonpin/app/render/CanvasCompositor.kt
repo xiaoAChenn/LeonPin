@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -28,15 +29,18 @@ import com.leonpin.core.model.ExifWatermarkConfig
 import com.leonpin.core.model.PaperBackground
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
+import com.leonpin.core.model.PhotoFillLayout
 import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.SlotMedia
 import com.leonpin.core.model.SplitAxis
 import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.StickerEffectType
 import com.leonpin.core.model.TextAlignMode
+import com.leonpin.core.model.TextFillMode
 import com.leonpin.core.model.TextFontStyle
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextPathMode
+import com.leonpin.core.model.TextVisualStyle
 import com.leonpin.core.model.WatermarkStyle
 import com.leonpin.core.text.TextAnimationEvaluator
 import kotlin.math.PI
@@ -146,6 +150,8 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                     height = hf,
                     minDim = minDim,
                     layer = layer,
+                    assetStore = assetStore,
+                    frameIndex = frameIndex,
                     progress = progress,
                 )
             }
@@ -170,6 +176,30 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         val canvas = Canvas(out)
         renderFrame(canvas, width, height, doc, assetStore, frameIndex, totalFrames, isExport)
         return out
+    }
+
+    fun sampleCanvasColorAt(
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        totalFrames: Int,
+        nx: Float,
+        ny: Float,
+    ): Long {
+        val aspect = doc.aspect.ratioWidth / doc.aspect.ratioHeight
+        val sw = if (aspect >= 1f) 240 else (240f * aspect).roundToInt().coerceAtLeast(80)
+        val sh = if (aspect >= 1f) (240f / aspect).roundToInt().coerceAtLeast(80) else 240
+        val key = "eyedrop_${sw}x${sh}_${doc.splitRoot.hashCode()}_${doc.slotMedia.hashCode()}_${doc.background.ordinal}_${doc.effectiveBackgroundFilter().ordinal}"
+        val snap = effectBitmapCache.get(key)?.takeIf { !it.isRecycled } ?: run {
+            // Render background + slots + non-text layers so eyedropper samples actual scene colors
+            val bgOnlyDoc = doc.copy(layers = doc.layers.filterNot { it is TextLayer })
+            renderToBitmap(sw, sh, bgOnlyDoc, assetStore, frameIndex, totalFrames, isExport = false).also {
+                effectBitmapCache.put(key, it)
+            }
+        }
+        val px = (nx.coerceIn(0f, 1f) * (snap.width - 1)).roundToInt().coerceIn(0, snap.width - 1)
+        val py = (ny.coerceIn(0f, 1f) * (snap.height - 1)).roundToInt().coerceIn(0, snap.height - 1)
+        return snap.getPixel(px, py).toLong() and 0xFFFFFFFFL
     }
 
     private fun renderBackgroundAndGrid(
@@ -1693,7 +1723,7 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
     }
 
     // -------------------------------------------------------------------------
-    // Text Layer (Straight, Circular Arc, Fonts, Pill BG, 7 Motion Effects)
+    // Text Layer (Straight, Vertical, Arc, Wave, Freehand, Photo-Fill, Gradient, Visual Styles, 10 Motions)
     // -------------------------------------------------------------------------
 
     private fun drawTextLayer(
@@ -1702,6 +1732,8 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         height: Float,
         minDim: Float,
         layer: TextLayer,
+        assetStore: AssetStore,
+        frameIndex: Int,
         progress: Float,
     ) {
         if (layer.text.isBlank()) return
@@ -1709,7 +1741,7 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         val anim = TextAnimationEvaluator.evaluate(layer.motionEffect, layer.motionIntensity, progress)
         val fontPx = layer.fontSizeSp.coerceIn(10f, 140f) * (minDim / 360f)
 
-        val paint = createTextPaint(layer, fontPx, anim.alpha, anim.glowAlpha)
+        val isFreehandWorld = layer.pathMode == TextPathMode.FREEHAND_PATH && layer.freehandPoints.size >= 2
         val cx = layer.x * width + anim.offsetXRatio * minDim
         val cy = layer.y * height + anim.offsetYRatio * minDim
         val finalScale = (layer.scale * anim.scale).coerceIn(0.15f, 6.0f)
@@ -1720,26 +1752,323 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             for (i in anim.trailCount downTo 1) {
                 val frac = i.toFloat() / (anim.trailCount + 1f)
                 val trailAlpha = (anim.alpha * (1f - frac) * 0.52f).coerceIn(0.05f, 0.7f)
-                val trailPaint = createTextPaint(layer, fontPx, trailAlpha, glowAlpha = 0f)
+                val trailPaint = createTextPaint(layer, fontPx, trailAlpha, glowAlpha = 0f, strokeBoost = 0f)
                 canvas.save()
-                canvas.translate(
-                    cx + anim.trailStepX * minDim * i,
-                    cy + anim.trailStepY * minDim * i,
-                )
-                canvas.rotate(finalRot)
-                canvas.scale(finalScale, finalScale)
-                drawTextGeometry(canvas, layer, trailPaint, fontPx, minDim, drawBackground = false)
+                if (isFreehandWorld) {
+                    canvas.translate(anim.trailStepX * minDim * i, anim.trailStepY * minDim * i)
+                    drawFreehandText(canvas, width, height, layer, trailPaint, fontPx, drawBackground = false)
+                } else {
+                    canvas.translate(
+                        cx + anim.trailStepX * minDim * i,
+                        cy + anim.trailStepY * minDim * i,
+                    )
+                    canvas.rotate(finalRot)
+                    canvas.scale(finalScale, finalScale)
+                    drawTextGeometry(canvas, layer, trailPaint, fontPx, minDim, drawBackground = false)
+                }
                 canvas.restore()
             }
         }
 
-        // Main text draw
+        // Main text draw (supports photo-fill, gradient, chromatic split, outline, ink stamp, glow)
         canvas.save()
-        canvas.translate(cx, cy)
-        canvas.rotate(finalRot)
-        canvas.scale(finalScale, finalScale)
-        drawTextGeometry(canvas, layer, paint, fontPx, minDim, drawBackground = true)
+        if (isFreehandWorld) {
+            canvas.translate(anim.offsetXRatio * minDim, anim.offsetYRatio * minDim)
+            drawStyledTextContent(
+                canvas = canvas,
+                layer = layer,
+                fontPx = fontPx,
+                minDim = minDim,
+                canvasW = width,
+                canvasH = height,
+                alphaFactor = anim.alpha,
+                glowAlpha = anim.glowAlpha,
+                strokeBoost = anim.strokeBoost,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                isFreehandWorld = true,
+            )
+        } else {
+            canvas.translate(cx, cy)
+            canvas.rotate(finalRot)
+            canvas.scale(finalScale, finalScale)
+            drawStyledTextContent(
+                canvas = canvas,
+                layer = layer,
+                fontPx = fontPx,
+                minDim = minDim,
+                canvasW = width,
+                canvasH = height,
+                alphaFactor = anim.alpha,
+                glowAlpha = anim.glowAlpha,
+                strokeBoost = anim.strokeBoost,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                isFreehandWorld = false,
+            )
+        }
         canvas.restore()
+    }
+
+    private fun drawStyledTextContent(
+        canvas: Canvas,
+        layer: TextLayer,
+        fontPx: Float,
+        minDim: Float,
+        canvasW: Float,
+        canvasH: Float,
+        alphaFactor: Float,
+        glowAlpha: Float,
+        strokeBoost: Float,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isFreehandWorld: Boolean,
+    ) {
+        val styleK = layer.visualStyleIntensity.coerceIn(0.1f, 1f)
+
+        fun renderWithPaint(p: Paint, drawBg: Boolean) {
+            if (isFreehandWorld) {
+                drawFreehandText(canvas, canvasW, canvasH, layer, p, fontPx, drawBackground = drawBg)
+            } else {
+                drawTextGeometry(canvas, layer, p, fontPx, minDim, drawBackground = drawBg)
+            }
+        }
+
+        val approxBounds = estimateLocalTextBounds(layer, fontPx, minDim, canvasW, canvasH, isFreehandWorld)
+
+        // 1. Pre-pass visual styles (behind main glyphs)
+        when (layer.visualStyle) {
+            TextVisualStyle.CHROMATIC_GLOW -> {
+                val shift = fontPx * (0.045f + 0.065f * styleK)
+                val blurR = (fontPx * (0.06f + 0.14f * styleK)).coerceAtLeast(1.5f)
+                val cyanPaint = createTextPaint(layer, fontPx, alphaFactor * 0.78f, 0f, strokeBoost).apply {
+                    color = Color.argb((alphaFactor * 205f).roundToInt().coerceIn(0, 255), 56, 224, 245)
+                    maskFilter = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
+                }
+                val magentaPaint = createTextPaint(layer, fontPx, alphaFactor * 0.78f, 0f, strokeBoost).apply {
+                    color = Color.argb((alphaFactor * 205f).roundToInt().coerceIn(0, 255), 255, 76, 130)
+                    maskFilter = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
+                }
+                canvas.save()
+                canvas.translate(-shift, -shift * 0.35f)
+                renderWithPaint(cyanPaint, false)
+                canvas.restore()
+                canvas.save()
+                canvas.translate(shift, shift * 0.35f)
+                renderWithPaint(magentaPaint, false)
+                canvas.restore()
+            }
+
+            TextVisualStyle.STROKE -> {
+                val strokeColor = if (isDarkColor(layer.textColorArgb)) 0xFFFDFDFB.toInt() else 0xFF18201B.toInt()
+                val outlinePaint = createTextPaint(layer, fontPx, alphaFactor, 0f, 0f).apply {
+                    style = Paint.Style.STROKE
+                    strokeJoin = Paint.Join.ROUND
+                    strokeWidth = fontPx * (0.08f + 0.14f * styleK)
+                    color = strokeColor
+                }
+                renderWithPaint(outlinePaint, true)
+            }
+
+            TextVisualStyle.INK_STAMP -> {
+                val inkPaint = createTextPaint(layer, fontPx, alphaFactor * 0.45f, 0f, 0f).apply {
+                    style = Paint.Style.FILL_AND_STROKE
+                    strokeWidth = fontPx * (0.06f + 0.08f * styleK)
+                    maskFilter = BlurMaskFilter((fontPx * 0.09f * styleK).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
+                }
+                renderWithPaint(inkPaint, true)
+            }
+
+            else -> Unit
+        }
+
+        // 2. Main glyph pass (Photo Fill / Gradient / Solid / Outline / See-Through / Shadow / Bright Glow)
+        val hasPhotoFill = layer.fillMode == TextFillMode.PHOTO_FILL && layer.fillPhotoAssetIds.isNotEmpty()
+        if (hasPhotoFill && layer.visualStyle != TextVisualStyle.OUTLINE) {
+            val layerBounds = RectF(approxBounds).apply { inset(-fontPx * 0.8f, -fontPx * 0.8f) }
+            val saveLayer = canvas.saveLayer(layerBounds, null)
+            val maskPaint = createTextPaint(layer, fontPx, alphaFactor, 0f, strokeBoost).apply {
+                color = Color.argb((alphaFactor * 255f).roundToInt().coerceIn(0, 255), 255, 255, 255)
+            }
+            renderWithPaint(maskPaint, false)
+
+            val photoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            }
+            drawPhotoFillGrid(
+                canvas = canvas,
+                bounds = approxBounds,
+                assetIds = layer.fillPhotoAssetIds,
+                layout = layer.fillPhotoLayout,
+                seed = layer.fillPhotoSeed,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                paint = photoPaint,
+            )
+            canvas.restoreToCount(saveLayer)
+            return
+        }
+
+        val mainPaint = createTextPaint(layer, fontPx, alphaFactor, glowAlpha, strokeBoost)
+        if (layer.fillMode == TextFillMode.GRADIENT) {
+            val rad = Math.toRadians(layer.gradientAngleDeg.toDouble())
+            val halfW = approxBounds.width() * 0.5f
+            val halfH = approxBounds.height() * 0.5f
+            val dx = (cos(rad) * halfW).toFloat()
+            val dy = (sin(rad) * halfH).toFloat()
+            val c1 = applyAlpha(layer.textColorArgb.toInt(), alphaFactor)
+            val c2 = applyAlpha(layer.gradientEndColorArgb.toInt(), alphaFactor)
+            mainPaint.shader = LinearGradient(
+                approxBounds.centerX() - dx,
+                approxBounds.centerY() - dy,
+                approxBounds.centerX() + dx,
+                approxBounds.centerY() + dy,
+                intArrayOf(c1, c2),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+        }
+
+        when (layer.visualStyle) {
+            TextVisualStyle.OUTLINE -> {
+                mainPaint.style = Paint.Style.STROKE
+                mainPaint.strokeJoin = Paint.Join.ROUND
+                mainPaint.strokeWidth = fontPx * (0.045f + 0.065f * styleK)
+            }
+            TextVisualStyle.SHADOW -> {
+                val shadowColor = Color.argb((alphaFactor * 165f * styleK).roundToInt().coerceIn(30, 210), 12, 18, 14)
+                mainPaint.setShadowLayer(fontPx * (0.12f + 0.18f * styleK), fontPx * 0.07f, fontPx * 0.09f, shadowColor)
+            }
+            TextVisualStyle.SEE_THROUGH -> {
+                val baseC = mainPaint.color
+                mainPaint.color = Color.argb((Color.alpha(baseC) * (0.28f + 0.22f * (1f - styleK))).roundToInt().coerceIn(35, 160), Color.red(baseC), Color.green(baseC), Color.blue(baseC))
+                renderWithPaint(mainPaint, true)
+                val rimPaint = createTextPaint(layer, fontPx, alphaFactor * 0.92f, 0f, 0f).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = fontPx * (0.032f + 0.025f * styleK)
+                    color = Color.argb((alphaFactor * 235f).roundToInt().coerceIn(0, 255), 255, 255, 255)
+                }
+                renderWithPaint(rimPaint, false)
+                return
+            }
+            TextVisualStyle.BRIGHT_GLOW -> {
+                val glowC = Color.argb((alphaFactor * 245f).roundToInt().coerceIn(0, 255), Color.red(mainPaint.color), Color.green(mainPaint.color), Color.blue(mainPaint.color))
+                mainPaint.setShadowLayer(fontPx * (0.24f + 0.44f * styleK), 0f, 0f, glowC)
+            }
+            else -> Unit
+        }
+
+        val drawBgNow = layer.visualStyle != TextVisualStyle.STROKE && layer.visualStyle != TextVisualStyle.INK_STAMP
+        renderWithPaint(mainPaint, drawBgNow)
+    }
+
+    private fun drawPhotoFillGrid(
+        canvas: Canvas,
+        bounds: RectF,
+        assetIds: List<String>,
+        layout: PhotoFillLayout,
+        seed: Int,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        paint: Paint,
+    ) {
+        if (assetIds.isEmpty() || bounds.width() <= 2f || bounds.height() <= 2f) return
+        val ordered = if (seed == 0 || assetIds.size <= 1) {
+            assetIds
+        } else {
+            assetIds.indices.sortedBy { deterministicHash(it * 31 + seed * 997) }.map { assetIds[it] }
+        }
+        val n = ordered.size
+        val aspect = (bounds.width() / bounds.height()).coerceIn(0.25f, 6f)
+        val cols = kotlin.math.ceil(kotlin.math.sqrt((n * aspect).toDouble())).toInt().coerceIn(1, min(n, 8))
+        val rows = kotlin.math.ceil(n.toDouble() / cols.toDouble()).toInt().coerceAtLeast(1)
+        val cellW = bounds.width() / cols.toFloat()
+        val cellH = bounds.height() / rows.toFloat()
+
+        val dst = RectF()
+        var idx = 0
+        for (r in 0 until rows) {
+            val staggerShift = if (layout == PhotoFillLayout.STAGGERED && r % 2 == 1) cellW * 0.35f else 0f
+            for (c in 0 until cols) {
+                val assetId = ordered[idx % n]
+                idx++
+                val bmp = assetStore.getFrameBitmap(assetId, frameIndex) ?: continue
+                val left = bounds.left + c * cellW - staggerShift
+                val top = bounds.top + r * cellH
+                dst.set(left, top, left + cellW + staggerShift + 1f, top + cellH + 1f)
+                val save = canvas.save()
+                canvas.clipRect(dst)
+                val bw = bmp.width.toFloat().coerceAtLeast(1f)
+                val bh = bmp.height.toFloat().coerceAtLeast(1f)
+                val scale = max(dst.width() / bw, dst.height() / bh)
+                val ox = dst.centerX() - bw * scale * 0.5f
+                val oy = dst.centerY() - bh * scale * 0.5f
+                val m = Matrix().apply {
+                    postScale(scale, scale)
+                    postTranslate(ox, oy)
+                }
+                canvas.drawBitmap(bmp, m, paint)
+                canvas.restoreToCount(save)
+            }
+        }
+    }
+
+    private fun estimateLocalTextBounds(
+        layer: TextLayer,
+        fontPx: Float,
+        minDim: Float,
+        canvasW: Float,
+        canvasH: Float,
+        isFreehandWorld: Boolean,
+    ): RectF {
+        if (isFreehandWorld) {
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+            for (pt in layer.freehandPoints) {
+                val px = pt.x * canvasW
+                val py = pt.y * canvasH
+                if (px < minX) minX = px
+                if (py < minY) minY = py
+                if (px > maxX) maxX = px
+                if (py > maxY) maxY = py
+            }
+            return RectF(minX - fontPx, minY - fontPx, maxX + fontPx, maxY + fontPx)
+        }
+        val probe = createTextPaint(layer, fontPx, 1f, 0f, 0f)
+        return when (layer.pathMode) {
+            TextPathMode.STRAIGHT, TextPathMode.WAVE -> {
+                val lines = layer.text.split('\n')
+                val maxW = (lines.maxOfOrNull { probe.measureText(it) } ?: fontPx).coerceAtLeast(fontPx)
+                val h = fontPx * 1.35f * lines.size + if (layer.pathMode == TextPathMode.WAVE) fontPx * 0.9f else 0f
+                RectF(-maxW * 0.6f, -h * 0.6f, maxW * 0.6f, h * 0.6f)
+            }
+            TextPathMode.VERTICAL -> {
+                val lines = layer.text.split('\n')
+                val maxChars = lines.maxOfOrNull { it.length } ?: 1
+                val w = fontPx * 1.25f * lines.size
+                val h = fontPx * 1.15f * maxChars
+                RectF(-w * 0.6f, -h * 0.6f, w * 0.6f, h * 0.6f)
+            }
+            TextPathMode.CIRCULAR_ARC, TextPathMode.FREEHAND_PATH -> {
+                val r = (minDim * layer.arcRadiusRatio.coerceIn(0.10f, 0.48f)).coerceAtLeast(fontPx * 1.1f) + fontPx
+                RectF(-r, -r, r, r)
+            }
+        }
+    }
+
+    private fun applyAlpha(color: Int, factor: Float): Int = Color.argb(
+        (Color.alpha(color) * factor).roundToInt().coerceIn(0, 255),
+        Color.red(color),
+        Color.green(color),
+        Color.blue(color),
+    )
+
+    private fun isDarkColor(argb: Long): Boolean {
+        val c = argb.toInt()
+        val lum = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+        return lum < 0.52f
     }
 
     private fun createTextPaint(
@@ -1747,15 +2076,10 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         fontPx: Float,
         alphaFactor: Float,
         glowAlpha: Float,
+        strokeBoost: Float,
     ): Paint {
         val baseColor = layer.textColorArgb.toInt()
-        val combinedAlpha = ((Color.alpha(baseColor) * alphaFactor).roundToInt()).coerceIn(0, 255)
-        val effectiveColor = Color.argb(
-            combinedAlpha,
-            Color.red(baseColor),
-            Color.green(baseColor),
-            Color.blue(baseColor),
-        )
+        val effectiveColor = applyAlpha(baseColor, alphaFactor)
         return Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = effectiveColor
             textSize = fontPx
@@ -1765,9 +2089,16 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                 TextAlignMode.CENTER -> Paint.Align.CENTER
                 TextAlignMode.RIGHT -> Paint.Align.RIGHT
             }
+            val extraSpacing = layer.letterSpacingRatio.coerceIn(-0.05f, 0.45f)
             if (layer.fontStyle == TextFontStyle.PIXEL) {
-                letterSpacing = 0.12f
+                letterSpacing = 0.12f + extraSpacing
                 isSubpixelText = false
+            } else if (abs(extraSpacing) > 0.005f) {
+                letterSpacing = extraSpacing
+            }
+            if (strokeBoost > 0.01f) {
+                style = Paint.Style.FILL_AND_STROKE
+                strokeWidth = fontPx * 0.09f * strokeBoost
             }
             if (glowAlpha > 0.01f) {
                 val glowColor = Color.argb(
@@ -1787,6 +2118,40 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         TextFontStyle.MONO -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         TextFontStyle.CURSIVE -> Typeface.create("cursive", Typeface.ITALIC)
         TextFontStyle.PIXEL -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+
+    private fun drawFreehandText(
+        canvas: Canvas,
+        canvasW: Float,
+        canvasH: Float,
+        layer: TextLayer,
+        paint: Paint,
+        fontPx: Float,
+        drawBackground: Boolean,
+    ) {
+        val pts = layer.freehandPoints
+        if (pts.size < 2) return
+        val path = Path().apply {
+            moveTo(pts.first().x * canvasW, pts.first().y * canvasH)
+            for (i in 1 until pts.size) {
+                lineTo(pts[i].x * canvasW, pts[i].y * canvasH)
+            }
+        }
+        val bgColor = layer.bgColorArgb
+        if (drawBackground && bgColor != null) {
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = fontPx * 1.38f
+                color = bgColor.toInt()
+            }
+            canvas.drawPath(path, bgPaint)
+        }
+        val prevAlign = paint.textAlign
+        paint.textAlign = Paint.Align.CENTER
+        canvas.drawTextOnPath(layer.text.replace('\n', ' '), path, 0f, fontPx * 0.34f, paint)
+        paint.textAlign = prevAlign
     }
 
     private fun drawTextGeometry(
@@ -1831,7 +2196,71 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
                 }
             }
 
-            TextPathMode.CIRCULAR_ARC -> {
+            TextPathMode.VERTICAL -> {
+                val cols = layer.text.split('\n')
+                val colStep = fontPx * 1.24f
+                val charStep = fontPx * (1.08f + layer.letterSpacingRatio.coerceIn(0f, 0.4f))
+                val totalW = colStep * cols.size
+                val maxChars = cols.maxOfOrNull { it.length } ?: 1
+                val totalH = charStep * maxChars
+
+                val bgColor = layer.bgColorArgb
+                if (drawBackground && bgColor != null) {
+                    val pad = fontPx * 0.34f
+                    val bgRect = RectF(
+                        -totalW * 0.5f - pad,
+                        -totalH * 0.5f - pad,
+                        totalW * 0.5f + pad,
+                        totalH * 0.5f + pad,
+                    )
+                    solidPaint.color = bgColor.toInt()
+                    canvas.drawRoundRect(bgRect, fontPx * 0.36f, fontPx * 0.36f, solidPaint)
+                }
+
+                val prevAlign = paint.textAlign
+                paint.textAlign = Paint.Align.CENTER
+                cols.forEachIndexed { colIdx, colText ->
+                    // Right-to-left traditional vertical editorial column order
+                    val cx = totalW * 0.5f - colStep * (colIdx + 0.5f)
+                    val colH = colText.length * charStep
+                    val startY = -colH * 0.5f + fontPx * 0.82f
+                    colText.forEachIndexed { charIdx, ch ->
+                        canvas.drawText(ch.toString(), cx, startY + charIdx * charStep, paint)
+                    }
+                }
+                paint.textAlign = prevAlign
+            }
+
+            TextPathMode.WAVE -> {
+                val singleLine = layer.text.replace('\n', ' ')
+                val textW = paint.measureText(singleLine).coerceAtLeast(fontPx * 3f)
+                val span = textW * 1.18f
+                val amp = fontPx * 0.38f
+                val segments = 32
+                val wavePath = Path()
+                for (i in 0..segments) {
+                    val t = i.toFloat() / segments.toFloat()
+                    val x = -span * 0.5f + t * span
+                    val y = sin(t * 2.0 * PI * 1.35).toFloat() * amp
+                    if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                }
+                val bgColor = layer.bgColorArgb
+                if (drawBackground && bgColor != null) {
+                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeCap = Paint.Cap.ROUND
+                        strokeWidth = fontPx * 1.38f
+                        color = bgColor.toInt()
+                    }
+                    canvas.drawPath(wavePath, bgPaint)
+                }
+                val prevAlign = paint.textAlign
+                paint.textAlign = Paint.Align.CENTER
+                canvas.drawTextOnPath(singleLine, wavePath, 0f, fontPx * 0.34f, paint)
+                paint.textAlign = prevAlign
+            }
+
+            TextPathMode.CIRCULAR_ARC, TextPathMode.FREEHAND_PATH -> {
                 val singleLine = layer.text.replace('\n', ' ')
                 val radius = (minDim * layer.arcRadiusRatio.coerceIn(0.10f, 0.48f)).coerceAtLeast(fontPx * 1.1f)
                 val sweep = layer.arcSweepDeg.coerceIn(45f, 355f)

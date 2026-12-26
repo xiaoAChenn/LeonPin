@@ -12,6 +12,7 @@ data class TextAnimState(
     val rotationDeg: Float = 0f,
     val alpha: Float = 1f,
     val glowAlpha: Float = 0f,
+    val strokeBoost: Float = 0f,
     val trailCount: Int = 0,
     val trailStepX: Float = 0f,
     val trailStepY: Float = 0f,
@@ -35,6 +36,30 @@ object TextAnimationEvaluator {
 
         return when (effect) {
             TextMotionEffect.NONE -> TextAnimState()
+
+            TextMotionEffect.FADE_IN -> {
+                val wave = 0.5f - 0.5f * c1
+                TextAnimState(
+                    alpha = (0.18f + 0.82f * wave * k + (1f - k) * 0.82f).coerceIn(0.15f, 1f),
+                    offsetYRatio = (1f - wave) * 0.022f * k,
+                )
+            }
+
+            TextMotionEffect.BOUNCE -> {
+                val hop = kotlin.math.abs(s1)
+                TextAnimState(
+                    offsetYRatio = -0.042f * k * hop,
+                    scale = 1f + 0.10f * k * (hop - 0.35f),
+                )
+            }
+
+            TextMotionEffect.WEIGHT_WAVE -> {
+                val pulse = 0.5f + 0.5f * s1
+                TextAnimState(
+                    scale = 1f + 0.06f * k * s1,
+                    strokeBoost = pulse * k,
+                )
+            }
 
             TextMotionEffect.BREATHE -> TextAnimState(
                 scale = 1f + 0.14f * k * s1,

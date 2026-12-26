@@ -122,6 +122,31 @@ class MediaImportService(
         }
     }
 
+    suspend fun importTextFillPhotos(
+        uris: List<Uri>,
+        onProgress: (Float) -> Unit = {},
+    ): List<String> = withContext(Dispatchers.IO) {
+        val chosen = uris.take(36)
+        val ids = ArrayList<String>(chosen.size)
+        chosen.forEachIndexed { index, uri ->
+            val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+            val bmp = if (mime.startsWith("video/")) {
+                extractSingleFrameFromVideoUri(uri, MAX_TEXT_FILL_DIM)
+            } else {
+                val rawBytes = readUriBytesLimited(uri, MAX_PROBE_BYTES)
+                val exif = extractExifAndOrientation(uri, rawBytes)
+                decodeStaticBitmap(uri, rawBytes, MAX_TEXT_FILL_DIM, exif.orientation)
+            }
+            if (bmp != null) {
+                val id = generateAssetId()
+                assetStore.putStaticBitmap(id, bmp, isCutout = false, exif = null)
+                ids.add(id)
+            }
+            onProgress((index + 1).toFloat() / chosen.size.coerceAtLeast(1))
+        }
+        ids
+    }
+
     suspend fun importPhotoCard(
         uri: Uri,
         preferDynamic: Boolean,
@@ -531,6 +556,7 @@ class MediaImportService(
         private const val MAX_SLOT_STATIC_DIM = 2048
         private const val MAX_CARD_STATIC_DIM = 1440
         private const val MAX_CUTOUT_STATIC_DIM = 1440
+        private const val MAX_TEXT_FILL_DIM = 480
         private const val MAX_DYNAMIC_DIM = 720
         private const val MAX_DYNAMIC_FRAMES = 36
     }

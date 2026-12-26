@@ -67,6 +67,7 @@ private data class GalleryPickerRequest(
     val target: PendingImportTarget,
     val slotId: String? = null,
     val allowMultiSelect: Boolean = false,
+    val maxSelection: Int = MAX_BATCH_SLOTS,
 )
 
 @Composable
@@ -97,14 +98,14 @@ fun EditorScreen(
         val keepLive = systemPickKeepLive
         systemPickRequest = null
         if (uris.isNotEmpty() && req != null) {
-            if (req.target == PendingImportTarget.SLOT) {
-                state.onBatchSlotsPicked(
+            when {
+                req.target == PendingImportTarget.SLOT -> state.onBatchSlotsPicked(
                     uris = uris,
                     startSlotId = req.slotId,
                     keepLive = keepLive,
                 )
-            } else {
-                state.onMediaPicked(uri = uris.first(), target = req.target, slotId = req.slotId)
+                req.target == PendingImportTarget.TEXT_FILL_PHOTOS -> state.onTextFillPhotosPicked(uris)
+                else -> state.onMediaPicked(uri = uris.first(), target = req.target, slotId = req.slotId)
             }
         }
     }
@@ -113,11 +114,13 @@ fun EditorScreen(
         target: PendingImportTarget,
         slotId: String? = null,
         allowMultiSelect: Boolean = false,
+        maxSelection: Int = MAX_BATCH_SLOTS,
     ) {
         galleryRequest = GalleryPickerRequest(
             target = target,
             slotId = slotId,
             allowMultiSelect = allowMultiSelect,
+            maxSelection = maxSelection,
         )
     }
 
@@ -162,6 +165,15 @@ fun EditorScreen(
                 selectedLayerId = state.selectedLayerId,
                 selectedSlotId = state.selectedSlotId,
                 isGridAdjustMode = state.isGridAdjustMode,
+                isEyedropperActive = state.isEyedropperActive,
+                eyedropperPos = state.eyedropperNormPos,
+                eyedropperColorArgb = state.eyedropperPalette?.exactArgb,
+                onSampleEyedropper = { nx, ny -> state.sampleEyedropperAt(nx, ny, compositor) },
+                onFinishEyedropper = { state.stopEyedropper() },
+                isFreehandDrawingActive = state.isFreehandDrawingActive,
+                onUpdateFreehandPath = { pts -> state.updateFreehandPathLive(pts) },
+                onClearFreehandPath = { state.clearFreehandPath() },
+                onFinishFreehandPath = { state.stopFreehandPathDraw() },
                 onTapEmptySlot = { slotId ->
                     launchGallery(
                         target = PendingImportTarget.SLOT,
@@ -205,7 +217,17 @@ fun EditorScreen(
             // 3. Bottom Dock or Contextual Sub-Editor
             when (state.activeSubEditor) {
                 SubEditorMode.GRID_ADJUST -> GridAdjustSubEditor(state = state)
-                SubEditorMode.TEXT -> TextSubEditor(state = state)
+                SubEditorMode.TEXT -> TextSubEditor(
+                    state = state,
+                    onRequestEyedropper = { state.startEyedropper(compositor) },
+                    onRequestTextFillPhotos = {
+                        launchGallery(
+                            target = PendingImportTarget.TEXT_FILL_PHOTOS,
+                            allowMultiSelect = true,
+                            maxSelection = 36,
+                        )
+                    },
+                )
                 SubEditorMode.STICKER -> StickerSubEditor(
                     state = state,
                     onOpenRefine = { layerId -> state.openCutoutRefiner(layerId) },
@@ -298,7 +320,8 @@ fun EditorScreen(
         val activeGallery = galleryRequest
         if (activeGallery != null) {
             val hint = when {
-                activeGallery.allowMultiSelect -> "可多选 1~$MAX_BATCH_SLOTS 张，按序号自动填入拼图网格"
+                activeGallery.target == PendingImportTarget.TEXT_FILL_PHOTOS -> "可多选 1~36 张照片填入文字笔画"
+                activeGallery.allowMultiSelect -> "可多选 1~${activeGallery.maxSelection} 张，按序号自动填入拼图网格"
                 activeGallery.target == PendingImportTarget.CUTOUT_STICKER -> "单选 1 张主体照片，将自动离线抠图"
                 activeGallery.target == PendingImportTarget.PHOTO_CARD_PLAYER -> "单选 1 张照片生成播放器浮窗卡片"
                 activeGallery.target == PendingImportTarget.PHOTO_CARD_RAW -> "单选 1 张原片叠拼到画布"
@@ -307,23 +330,29 @@ fun EditorScreen(
             LocalGallerySheet(
                 repository = galleryRepository,
                 allowMultiSelect = activeGallery.allowMultiSelect,
-                maxSelection = MAX_BATCH_SLOTS,
+                maxSelection = activeGallery.maxSelection,
                 headerHint = hint,
                 onConfirm = { uris, keepLive ->
                     galleryRequest = null
-                    if (activeGallery.target == PendingImportTarget.SLOT && activeGallery.allowMultiSelect) {
-                        state.onBatchSlotsPicked(
-                            uris = uris,
-                            startSlotId = activeGallery.slotId,
-                            keepLive = keepLive,
-                        )
-                    } else {
-                        uris.firstOrNull()?.let { uri ->
-                            state.onMediaPicked(
-                                uri = uri,
-                                target = activeGallery.target,
-                                slotId = activeGallery.slotId,
+                    when {
+                        activeGallery.target == PendingImportTarget.TEXT_FILL_PHOTOS -> {
+                            state.onTextFillPhotosPicked(uris)
+                        }
+                        activeGallery.target == PendingImportTarget.SLOT && activeGallery.allowMultiSelect -> {
+                            state.onBatchSlotsPicked(
+                                uris = uris,
+                                startSlotId = activeGallery.slotId,
+                                keepLive = keepLive,
                             )
+                        }
+                        else -> {
+                            uris.firstOrNull()?.let { uri ->
+                                state.onMediaPicked(
+                                    uri = uri,
+                                    target = activeGallery.target,
+                                    slotId = activeGallery.slotId,
+                                )
+                            }
                         }
                     }
                 },
