@@ -5,11 +5,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.leonpin.app.cutout.OnnxCutoutEngine
 import com.leonpin.app.export.ExportFormat
 import com.leonpin.app.export.ExportResult
 import com.leonpin.app.export.MediaExporter
 import com.leonpin.app.media.AssetStore
+import com.leonpin.app.media.CutoutRefineData
 import com.leonpin.app.media.ExifInfo
+import com.leonpin.app.media.LoadedAsset
 import com.leonpin.app.media.MediaImportService
 import com.leonpin.core.layout.BatchSlotPlanner
 import com.leonpin.core.layout.SplitTreeLayout
@@ -48,6 +51,7 @@ enum class StyleSubTab(val label: String) {
     ASPECT("比例"),
     SEAM("接缝"),
     BACKGROUND("背景"),
+    LIGHTING("光影"),
     LIVE("实况"),
     WATERMARK("水印"),
 }
@@ -58,6 +62,9 @@ enum class SubEditorMode {
     TEXT,
     STICKER,
     PHOTO_CARD,
+    REFINE_CUTOUT,
+    PHOTO_FRAME_PICK,
+    RESET_CONFIRM,
     EXPORT,
     INFO,
     MOTION_CHOICE,
@@ -134,6 +141,15 @@ class EditorViewModel(
         private set
 
     var pendingMotionChoice by mutableStateOf<PendingMotionChoice?>(null)
+        private set
+
+    var pendingRefineData by mutableStateOf<CutoutRefineData?>(null)
+        private set
+
+    var pendingRefineLayerId by mutableStateOf<String?>(null)
+        private set
+
+    var pendingPhotoCardAsset by mutableStateOf<LoadedAsset?>(null)
         private set
 
     var showAddLayerMenu by mutableStateOf(false)
@@ -215,6 +231,17 @@ class EditorViewModel(
             selectedSlotId = null
         }
         currentFrame = 0
+    }
+
+    fun requestResetConfirm() {
+        showAddLayerMenu = false
+        activeSubEditor = SubEditorMode.RESET_CONFIRM
+    }
+
+    fun dismissResetConfirm() {
+        if (activeSubEditor == SubEditorMode.RESET_CONFIRM) {
+            activeSubEditor = SubEditorMode.NONE
+        }
     }
 
     fun resetAll() {
@@ -340,6 +367,16 @@ class EditorViewModel(
         if (!doc.slotMedia.containsKey(slotId)) return
         commitDoc(doc.copy(slotMedia = doc.slotMedia - slotId))
         selectedSlotId = null
+        showToast("已移除该格照片")
+    }
+
+    fun swapSlots(fromSlotId: String, toSlotId: String) {
+        if (fromSlotId == toSlotId) return
+        val swapped = doc.swapSlotMedia(fromSlotId, toSlotId)
+        if (swapped == doc) return
+        commitDoc(swapped)
+        selectedSlotId = toSlotId
+        showToast("已互换格子位置")
     }
 
     // ---- Layer Management ----
@@ -356,6 +393,104 @@ class EditorViewModel(
         selectedLayerId = null
         selectedSlotId = null
         showAddLayerMenu = false
+    }
+
+    fun openCutoutRefiner(layerId: String) {
+        val target = doc.layers.firstOrNull { it.id == layerId } as? CutoutStickerLayer ?: return
+        if (target.isDynamic) {
+            showToast("动态多帧贴纸暂不支持逐帧精修，可在底栏调特效")
+            return
+        }
+        selectedLayerId = layerId
+        selectedSlotId = null
+        showAddLayerMenu = false
+        scope.launch {
+            busyMessage = "正在加载精修画布..."
+            busyProgress = null
+            val loaded = withContext(Dispatchers.IO) {
+                assetStore.loadRefineData(target.assetId)
+            }
+            busyMessage = null
+            if (loaded == null) {
+                showToast("该贴纸缺少可精修的原图数据")
+                return@launch
+            }
+            pendingRefineLayerId = layerId
+            pendingRefineData = loaded
+            activeSubEditor = SubEditorMode.REFINE_CUTOUT
+        }
+    }
+
+    fun dismissCutoutRefiner() {
+        pendingRefineData = null
+        pendingRefineLayerId = null
+        if (activeSubEditor == SubEditorMode.REFINE_CUTOUT) {
+            activeSubEditor = SubEditorMode.NONE
+        }
+    }
+
+    fun commitRefinedCutout(
+        editedMask: android.graphics.Bitmap,
+        onCacheInvalidated: () -> Unit,
+    ) {
+        val layerId = pendingRefineLayerId ?: return
+        val refine = pendingRefineData ?: return
+        val target = doc.layers.firstOrNull { it.id == layerId } as? CutoutStickerLayer ?: return
+        pendingRefineData = null
+        pendingRefineLayerId = null
+        activeSubEditor = SubEditorMode.NONE
+
+        scope.launch {
+            busyMessage = "正在应用精修结果..."
+            busyProgress = null
+            try {
+                withContext(Dispatchers.Default) {
+                    val cropped = OnnxCutoutEngine.composeCutoutFromMask(refine.source, editedMask)
+                    assetStore.saveRefinedCutout(
+                        assetId = target.assetId,
+                        editedMask = editedMask,
+                        croppedResult = cropped,
+                    )
+                }
+                onCacheInvalidated()
+                assetVersion += 1
+                showToast("主体精修已应用")
+            } catch (t: Throwable) {
+                showToast("精修保存失败：${t.message ?: "请重试"}")
+            } finally {
+                busyMessage = null
+                busyProgress = null
+            }
+        }
+    }
+
+    fun confirmPhotoFrameChoice(style: PhotoCardStyle) {
+        val asset = pendingPhotoCardAsset ?: return
+        pendingPhotoCardAsset = null
+        activeSubEditor = SubEditorMode.NONE
+        val offset = ((doc.layers.size % 4) - 1.5f) * 0.03f
+        val card = PhotoCardLayer(
+            id = "card_${UUID.randomUUID().toString().take(8)}",
+            assetId = asset.id,
+            style = style,
+            cardTitle = if (asset.isDynamic) "Live Moment" else "Now Playing",
+            cardSubtitle = "来拼 · LeonPin",
+            x = (0.5f + offset).coerceIn(0.25f, 0.75f),
+            y = (0.48f + offset).coerceIn(0.25f, 0.75f),
+            scale = 0.50f,
+            isDynamic = asset.isDynamic,
+            frameCount = asset.frameCount,
+        )
+        commitDoc(doc.copy(layers = doc.layers + card))
+        selectedLayerId = card.id
+        selectedSlotId = null
+    }
+
+    fun dismissPhotoFrameChoice() {
+        pendingPhotoCardAsset = null
+        if (activeSubEditor == SubEditorMode.PHOTO_FRAME_PICK) {
+            activeSubEditor = SubEditorMode.NONE
+        }
     }
 
     fun openLayerEditor(layerId: String) {
@@ -485,6 +620,26 @@ class EditorViewModel(
     fun setSeam(seam: SeamStyle) = commitDoc(doc.copy(seam = seam))
 
     fun setBackground(background: PaperBackground) = commitDoc(doc.copy(background = background))
+
+    fun setVignetteIntensityLive(value: Float) {
+        previewDoc(doc.copy(vignetteIntensity = value.coerceIn(0f, 1f)))
+    }
+
+    fun setBackgroundBlurIntensityLive(value: Float) {
+        previewDoc(doc.copy(backgroundBlurIntensity = value.coerceIn(0f, 1f)))
+    }
+
+    fun commitLightingChanges() {
+        if (doc != undoStack.current) {
+            undoStack.push(doc)
+            canUndo = undoStack.canUndo
+        }
+    }
+
+    fun resetLighting() {
+        if (doc.vignetteIntensity == 0f && doc.backgroundBlurIntensity == 0f) return
+        commitDoc(doc.copy(vignetteIntensity = 0f, backgroundBlurIntensity = 0f))
+    }
 
     fun updateExifWatermark(transform: (ExifWatermarkConfig) -> ExifWatermarkConfig) {
         commitDoc(doc.copy(exifWatermark = transform(doc.exifWatermark)))
@@ -798,18 +953,24 @@ class EditorViewModel(
                         selectedSlotId = null
                     }
 
-                    PendingImportTarget.PHOTO_CARD_RAW,
+                    PendingImportTarget.PHOTO_CARD_RAW -> {
+                        if (updatedDoc != doc) {
+                            previewDoc(updatedDoc)
+                        }
+                        pendingPhotoCardAsset = asset
+                        activeSubEditor = SubEditorMode.PHOTO_FRAME_PICK
+                    }
+
                     PendingImportTarget.PHOTO_CARD_PLAYER -> {
-                        val isPlayer = target == PendingImportTarget.PHOTO_CARD_PLAYER
                         val card = PhotoCardLayer(
                             id = "card_${UUID.randomUUID().toString().take(8)}",
                             assetId = asset.id,
-                            style = if (isPlayer) PhotoCardStyle.NOW_PLAYING else PhotoCardStyle.RAW_PHOTO,
+                            style = PhotoCardStyle.NOW_PLAYING,
                             cardTitle = if (asset.isDynamic) "Live Moment" else "Now Playing",
                             cardSubtitle = "来拼 · LeonPin",
                             x = 0.5f,
                             y = 0.48f,
-                            scale = if (isPlayer) 0.56f else 0.50f,
+                            scale = 0.56f,
                             isDynamic = asset.isDynamic,
                             frameCount = asset.frameCount,
                         )

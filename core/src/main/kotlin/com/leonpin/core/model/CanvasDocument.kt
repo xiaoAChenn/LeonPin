@@ -94,7 +94,10 @@ enum class StickerEffectType(val label: String) {
 }
 
 enum class PhotoCardStyle(val label: String) {
-    RAW_PHOTO("原片"),
+    MINIMAL("极简"),
+    THIN_BORDER("窄边框"),
+    POLAROID("拍立得"),
+    FILM("胶片"),
     NOW_PLAYING("播放器"),
 }
 
@@ -159,7 +162,7 @@ data class CutoutStickerLayer(
 data class PhotoCardLayer(
     override val id: String,
     val assetId: String,
-    val style: PhotoCardStyle = PhotoCardStyle.RAW_PHOTO,
+    val style: PhotoCardStyle = PhotoCardStyle.THIN_BORDER,
     val cardTitle: String = "Now Playing",
     val cardSubtitle: String = "LeonPin Live",
     val progress: Float = 0.58f,
@@ -213,7 +216,19 @@ data class CanvasDocument(
     val layers: List<LayerItem> = emptyList(),
     val exifWatermark: ExifWatermarkConfig = ExifWatermarkConfig(),
     val dynamicDurationMs: Long = MAX_DYNAMIC_DURATION_MS,
+    val vignetteIntensity: Float = 0f,
+    val backgroundBlurIntensity: Float = 0f,
 ) {
+    fun swapSlotMedia(fromSlotId: String, toSlotId: String): CanvasDocument {
+        if (fromSlotId == toSlotId) return this
+        val fromMedia = slotMedia[fromSlotId]
+        val toMedia = slotMedia[toSlotId]
+        if (fromMedia == null && toMedia == null) return this
+        val next = LinkedHashMap(slotMedia)
+        if (fromMedia != null) next[toSlotId] = fromMedia else next.remove(toSlotId)
+        if (toMedia != null) next[fromSlotId] = toMedia else next.remove(fromSlotId)
+        return copy(slotMedia = next)
+    }
     fun dynamicMediaCount(): Int {
         val dynamicSlots = slotMedia.values.count { it.isDynamic }
         val dynamicLayers = layers.count { layer ->

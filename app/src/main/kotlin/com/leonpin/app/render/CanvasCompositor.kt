@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -53,6 +54,10 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
     private val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
+    fun invalidateAssetCache() {
+        effectBitmapCache.evictAll()
+    }
+
     fun renderFrame(
         canvas: Canvas,
         width: Int,
@@ -75,10 +80,104 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             wrapped.toFloat() / totalFrames.toFloat()
         }
 
-        // 1. Paper background
+        // 1~3. Paper background + Grid slots + Seams (optionally blurred behind foreground layers)
+        val blurAmount = doc.backgroundBlurIntensity.coerceIn(0f, 1f)
+        if (blurAmount > 0.01f) {
+            val blurredBg = getOrRenderBlurredBackground(
+                width = width,
+                height = height,
+                doc = doc,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                isExport = isExport,
+                blurAmount = blurAmount,
+            )
+            canvas.drawBitmap(blurredBg, null, RectF(0f, 0f, wf, hf), bitmapPaint)
+        } else {
+            renderBackgroundAndGrid(
+                canvas = canvas,
+                wf = wf,
+                hf = hf,
+                minDim = minDim,
+                doc = doc,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                isExport = isExport,
+            )
+        }
+
+        // 3b. Global vignette overlay (subtle filmic edge darkening behind foreground stickers/text)
+        val vignetteAmount = doc.vignetteIntensity.coerceIn(0f, 1f)
+        if (vignetteAmount > 0.01f) {
+            drawVignetteOverlay(canvas, wf, hf, vignetteAmount)
+        }
+
+        // 4. Unified Z-ordered foreground layers
+        for (layer in doc.layers) {
+            when (layer) {
+                is CutoutStickerLayer -> drawCutoutStickerLayer(
+                    canvas = canvas,
+                    width = wf,
+                    height = hf,
+                    minDim = minDim,
+                    layer = layer,
+                    assetStore = assetStore,
+                    frameIndex = frameIndex,
+                    progress = progress,
+                )
+                is PhotoCardLayer -> drawPhotoCardLayer(
+                    canvas = canvas,
+                    width = wf,
+                    height = hf,
+                    minDim = minDim,
+                    layer = layer,
+                    assetStore = assetStore,
+                    frameIndex = frameIndex,
+                )
+                is TextLayer -> drawTextLayer(
+                    canvas = canvas,
+                    width = wf,
+                    height = hf,
+                    minDim = minDim,
+                    layer = layer,
+                    progress = progress,
+                )
+            }
+        }
+
+        // 5. EXIF watermark bar
+        if (doc.exifWatermark.enabled) {
+            drawExifWatermark(canvas, wf, hf, minDim, doc.exifWatermark)
+        }
+    }
+
+    fun renderToBitmap(
+        width: Int,
+        height: Int,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        totalFrames: Int,
+        isExport: Boolean = false,
+    ): Bitmap {
+        val out = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        renderFrame(canvas, width, height, doc, assetStore, frameIndex, totalFrames, isExport)
+        return out
+    }
+
+    private fun renderBackgroundAndGrid(
+        canvas: Canvas,
+        wf: Float,
+        hf: Float,
+        minDim: Float,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isExport: Boolean,
+    ) {
         drawPaperBackground(canvas, wf, hf, minDim, doc.background)
 
-        // 2. Grid slots + seam styling
         val resolved = SplitTreeLayout.resolve(doc.splitRoot)
         val seamMetrics = computeSeamMetrics(doc.seam, minDim)
         val gridBounds = RectF(
@@ -150,63 +249,131 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
             }
         }
 
-        // 3. Special binder rings overlay along internal dividers
         if (doc.seam == SeamStyle.BINDER_RINGS && resolved.dividers.isNotEmpty()) {
             drawBinderRings(canvas, innerBounds, resolved.dividers, minDim)
         }
-
-        // 4. Unified Z-ordered foreground layers
-        for (layer in doc.layers) {
-            when (layer) {
-                is CutoutStickerLayer -> drawCutoutStickerLayer(
-                    canvas = canvas,
-                    width = wf,
-                    height = hf,
-                    minDim = minDim,
-                    layer = layer,
-                    assetStore = assetStore,
-                    frameIndex = frameIndex,
-                    progress = progress,
-                )
-                is PhotoCardLayer -> drawPhotoCardLayer(
-                    canvas = canvas,
-                    width = wf,
-                    height = hf,
-                    minDim = minDim,
-                    layer = layer,
-                    assetStore = assetStore,
-                    frameIndex = frameIndex,
-                )
-                is TextLayer -> drawTextLayer(
-                    canvas = canvas,
-                    width = wf,
-                    height = hf,
-                    minDim = minDim,
-                    layer = layer,
-                    progress = progress,
-                )
-            }
-        }
-
-        // 5. EXIF watermark bar
-        if (doc.exifWatermark.enabled) {
-            drawExifWatermark(canvas, wf, hf, minDim, doc.exifWatermark)
-        }
     }
 
-    fun renderToBitmap(
+    private fun getOrRenderBlurredBackground(
         width: Int,
         height: Int,
         doc: CanvasDocument,
         assetStore: AssetStore,
         frameIndex: Int,
-        totalFrames: Int,
-        isExport: Boolean = false,
+        isExport: Boolean,
+        blurAmount: Float,
     ): Bitmap {
-        val out = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        renderFrame(canvas, width, height, doc, assetStore, frameIndex, totalFrames, isExport)
-        return out
+        val scale = if (isExport) 0.25f else 0.28f
+        val smallW = (width * scale).roundToInt().coerceIn(48, 360)
+        val smallH = (height * scale).roundToInt().coerceIn(48, 480)
+        val blurRadius = (blurAmount * 14f).roundToInt().coerceIn(1, 14)
+
+        val bgSig = 31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
+            doc.slotMedia.hashCode()
+        val hasDynamicSlot = doc.slotMedia.values.any { it.isDynamic }
+        val frameKey = if (hasDynamicSlot) frameIndex else 0
+        val cacheKey = "blurbg_${smallW}x${smallH}_${bgSig}_${frameKey}_${blurRadius}_${isExport}"
+
+        effectBitmapCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+
+        val buf = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(buf)
+        renderBackgroundAndGrid(
+            canvas = c,
+            wf = smallW.toFloat(),
+            hf = smallH.toFloat(),
+            minDim = min(smallW, smallH).toFloat(),
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = frameIndex,
+            isExport = isExport,
+        )
+        fastBoxBlurInPlace(buf, blurRadius, passes = 2)
+        effectBitmapCache.put(cacheKey, buf)
+        return buf
+    }
+
+    private fun fastBoxBlurInPlace(bitmap: Bitmap, radius: Int, passes: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 3 || h < 3 || radius <= 0) return
+        val src = IntArray(w * h)
+        val tmp = IntArray(w * h)
+        bitmap.getPixels(src, 0, w, 0, 0, w, h)
+        val div = radius * 2 + 1
+
+        repeat(passes) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val row = y * w
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dx in -radius..radius) {
+                    val p = src[row + dx.coerceIn(0, w - 1)]
+                    rSum += (p ushr 16) and 0xFF
+                    gSum += (p ushr 8) and 0xFF
+                    bSum += p and 0xFF
+                }
+                for (x in 0 until w) {
+                    tmp[row + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                    val outP = src[row + (x - radius).coerceIn(0, w - 1)]
+                    val inP = src[row + (x + radius + 1).coerceIn(0, w - 1)]
+                    rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
+                    gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
+                    bSum += (inP and 0xFF) - (outP and 0xFF)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dy in -radius..radius) {
+                    val p = tmp[dy.coerceIn(0, h - 1) * w + x]
+                    rSum += (p ushr 16) and 0xFF
+                    gSum += (p ushr 8) and 0xFF
+                    bSum += p and 0xFF
+                }
+                for (y in 0 until h) {
+                    src[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                    val outP = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val inP = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
+                    gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
+                    bSum += (inP and 0xFF) - (outP and 0xFF)
+                }
+            }
+        }
+        bitmap.setPixels(src, 0, w, 0, 0, w, h)
+    }
+
+    private fun drawVignetteOverlay(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        intensity: Float,
+    ) {
+        val edgeAlpha = (intensity * 195f).roundToInt().coerceIn(0, 210)
+        val midAlpha = (edgeAlpha * 0.28f).roundToInt()
+        val radius = max(width, height) * 0.78f
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                width * 0.5f,
+                height * 0.5f,
+                radius.coerceAtLeast(1f),
+                intArrayOf(
+                    Color.argb(0, 12, 18, 14),
+                    Color.argb(midAlpha, 12, 18, 14),
+                    Color.argb(edgeAlpha, 10, 14, 12),
+                ),
+                floatArrayOf(0.42f, 0.78f, 1.0f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, 0f, width, height, paint)
     }
 
     // -------------------------------------------------------------------------
@@ -973,11 +1140,152 @@ class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Contex
         canvas.rotate(layer.rotationDeg)
 
         when (layer.style) {
-            PhotoCardStyle.RAW_PHOTO -> drawRawPhotoCard(canvas, bitmap, cardW, layer.shadowEnabled, minDim)
+            PhotoCardStyle.MINIMAL -> drawMinimalPhotoCard(canvas, bitmap, cardW, layer.shadowEnabled, minDim)
+            PhotoCardStyle.THIN_BORDER -> drawRawPhotoCard(canvas, bitmap, cardW, layer.shadowEnabled, minDim)
+            PhotoCardStyle.POLAROID -> drawPolaroidPhotoCard(canvas, bitmap, cardW, layer.shadowEnabled, minDim)
+            PhotoCardStyle.FILM -> drawFilmPhotoCard(canvas, bitmap, cardW, layer.shadowEnabled, minDim)
             PhotoCardStyle.NOW_PLAYING -> drawNowPlayingCard(canvas, bitmap, cardW, layer, minDim)
         }
 
         canvas.restore()
+    }
+
+    private fun drawMinimalPhotoCard(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        cardW: Float,
+        shadowEnabled: Boolean,
+        minDim: Float,
+    ) {
+        val ratio = (bitmap.height.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)).coerceIn(0.65f, 1.45f)
+        val cardH = cardW * ratio
+        val radius = cardW * 0.045f
+        val cardRect = RectF(-cardW * 0.5f, -cardH * 0.5f, cardW * 0.5f, cardH * 0.5f)
+
+        if (shadowEnabled) {
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x30000000
+                maskFilter = BlurMaskFilter((minDim * 0.016f).coerceAtLeast(3f), BlurMaskFilter.Blur.NORMAL)
+            }
+            val shadowRect = RectF(cardRect).apply { offset(0f, minDim * 0.010f) }
+            canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
+        }
+
+        val save = canvas.save()
+        val clip = Path().apply { addRoundRect(cardRect, radius, radius, Path.Direction.CW) }
+        canvas.clipPath(clip)
+        drawCenterCroppedBitmap(canvas, bitmap, cardRect, 0f, 0f, 1f)
+        canvas.restoreToCount(save)
+    }
+
+    private fun drawPolaroidPhotoCard(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        cardW: Float,
+        shadowEnabled: Boolean,
+        minDim: Float,
+    ) {
+        val sidePad = cardW * 0.062f
+        val bottomChin = cardW * 0.21f
+        val photoW = cardW - sidePad * 2f
+        val ratio = (bitmap.height.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)).coerceIn(0.78f, 1.18f)
+        val photoH = photoW * ratio
+        val cardH = sidePad + photoH + bottomChin
+        val radius = cardW * 0.025f
+        val cardRect = RectF(-cardW * 0.5f, -cardH * 0.5f, cardW * 0.5f, cardH * 0.5f)
+        val photoRect = RectF(
+            cardRect.left + sidePad,
+            cardRect.top + sidePad,
+            cardRect.right - sidePad,
+            cardRect.top + sidePad + photoH,
+        )
+
+        if (shadowEnabled) {
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x3C0F1712
+                maskFilter = BlurMaskFilter((minDim * 0.020f).coerceAtLeast(3f), BlurMaskFilter.Blur.NORMAL)
+            }
+            val shadowRect = RectF(cardRect).apply { offset(0f, minDim * 0.013f) }
+            canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
+        }
+
+        solidPaint.color = 0xFFFAF9F4.toInt()
+        canvas.drawRoundRect(cardRect, radius, radius, solidPaint)
+
+        val save = canvas.save()
+        canvas.clipRect(photoRect)
+        drawCenterCroppedBitmap(canvas, bitmap, photoRect, 0f, 0f, 1f)
+        canvas.restoreToCount(save)
+
+        strokePaint.color = 0x1E1E2621
+        strokePaint.strokeWidth = (minDim * 0.002f).coerceAtLeast(1f)
+        canvas.drawRect(photoRect, strokePaint)
+        canvas.drawRoundRect(cardRect, radius, radius, strokePaint)
+    }
+
+    private fun drawFilmPhotoCard(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        cardW: Float,
+        shadowEnabled: Boolean,
+        minDim: Float,
+    ) {
+        val sideRail = cardW * 0.105f
+        val topPad = cardW * 0.055f
+        val bottomPad = cardW * 0.085f
+        val photoW = cardW - sideRail * 2f
+        val ratio = (bitmap.height.toFloat() / bitmap.width.toFloat().coerceAtLeast(1f)).coerceIn(0.68f, 1.35f)
+        val photoH = photoW * ratio
+        val cardH = topPad + photoH + bottomPad
+        val radius = cardW * 0.025f
+        val cardRect = RectF(-cardW * 0.5f, -cardH * 0.5f, cardW * 0.5f, cardH * 0.5f)
+        val photoRect = RectF(
+            cardRect.left + sideRail,
+            cardRect.top + topPad,
+            cardRect.right - sideRail,
+            cardRect.top + topPad + photoH,
+        )
+
+        if (shadowEnabled) {
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x440A0E0C
+                maskFilter = BlurMaskFilter((minDim * 0.018f).coerceAtLeast(3f), BlurMaskFilter.Blur.NORMAL)
+            }
+            val shadowRect = RectF(cardRect).apply { offset(0f, minDim * 0.012f) }
+            canvas.drawRoundRect(shadowRect, radius, radius, shadowPaint)
+        }
+
+        solidPaint.color = 0xFF171A18.toInt()
+        canvas.drawRoundRect(cardRect, radius, radius, solidPaint)
+
+        // Sprocket holes along left and right film rails
+        val holeCount = 6
+        val holeW = sideRail * 0.44f
+        val holeH = (cardH / (holeCount * 2f)).coerceAtLeast(4f)
+        val holeStep = cardH / holeCount
+        val holeR = holeW * 0.25f
+        solidPaint.color = 0xDDF3F4EF.toInt()
+        for (i in 0 until holeCount) {
+            val cy = cardRect.top + holeStep * (i + 0.5f)
+            val lx = cardRect.left + sideRail * 0.5f
+            val rx = cardRect.right - sideRail * 0.5f
+            canvas.drawRoundRect(lx - holeW * 0.5f, cy - holeH * 0.5f, lx + holeW * 0.5f, cy + holeH * 0.5f, holeR, holeR, solidPaint)
+            canvas.drawRoundRect(rx - holeW * 0.5f, cy - holeH * 0.5f, rx + holeW * 0.5f, cy + holeH * 0.5f, holeR, holeR, solidPaint)
+        }
+
+        val save = canvas.save()
+        val clip = Path().apply { addRoundRect(photoRect, radius * 0.8f, radius * 0.8f, Path.Direction.CW) }
+        canvas.clipPath(clip)
+        drawCenterCroppedBitmap(canvas, bitmap, photoRect, 0f, 0f, 1f)
+        canvas.restoreToCount(save)
+
+        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCCE8B968.toInt()
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = (bottomPad * 0.46f).coerceAtLeast(7f)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawText("01A · LEONPIN 400", 0f, cardRect.bottom - bottomPad * 0.28f, codePaint)
     }
 
     private fun drawRawPhotoCard(

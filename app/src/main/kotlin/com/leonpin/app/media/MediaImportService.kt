@@ -169,17 +169,23 @@ class MediaImportService(
             ?: throw IllegalStateException("无法解码所选图片")
         onProgress(if (runCutout) 0.25f else 0.85f)
 
-        val finalBitmap = if (runCutout) {
-            cutoutEngine.cutoutBitmap(staticBitmap)
+        val asset = if (runCutout) {
+            val bundle = cutoutEngine.cutoutBitmapWithMask(staticBitmap)
+            assetStore.putStaticCutoutWithRefineData(
+                assetId = assetId,
+                source = bundle.source,
+                autoMask = bundle.autoMask,
+                croppedResult = bundle.croppedResult,
+                exif = exifData.info,
+            )
         } else {
-            staticBitmap
+            assetStore.putStaticBitmap(
+                assetId = assetId,
+                bitmap = staticBitmap,
+                isCutout = false,
+                exif = exifData.info,
+            )
         }
-        val asset = assetStore.putStaticBitmap(
-            assetId = assetId,
-            bitmap = finalBitmap,
-            isCutout = runCutout,
-            exif = exifData.info,
-        )
         onProgress(1f)
         ImportedMedia(asset = asset, hasMotionPhoto = hasMotionPhoto)
     }

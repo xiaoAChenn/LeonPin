@@ -52,7 +52,10 @@ import com.leonpin.app.ui.components.InfoDialog
 import com.leonpin.app.ui.components.LocalGallerySheet
 import com.leonpin.app.ui.components.MotionChoiceDialog
 import com.leonpin.app.ui.components.PhotoCardSubEditor
+import com.leonpin.app.ui.components.PhotoFramePickerDialog
+import com.leonpin.app.ui.components.ResetConfirmDialog
 import com.leonpin.app.ui.components.StickerSubEditor
+import com.leonpin.app.ui.components.SubjectRefineScreen
 import com.leonpin.app.ui.components.TextSubEditor
 import com.leonpin.app.ui.components.ToastBanner
 import com.leonpin.app.ui.theme.LeonPinColors
@@ -143,7 +146,7 @@ fun EditorScreen(
                 onInfoClick = { state.openInfoDialog() },
                 onUndoClick = { state.undo() },
                 onTogglePlay = { state.togglePlayback() },
-                onResetClick = { state.resetAll() },
+                onResetClick = { state.requestResetConfirm() },
                 onExportClick = { state.openExportSheet() },
             )
 
@@ -175,11 +178,13 @@ fun EditorScreen(
                 },
                 onResetSlotCrop = { slotId -> state.resetSlotCrop(slotId) },
                 onClearSlot = { slotId -> state.clearSlot(slotId) },
+                onSwapSlots = { fromId, toId -> state.swapSlots(fromId, toId) },
                 onUpdateSlotTransform = { slotId, px, py, zoom ->
                     state.updateSlotTransformLive(slotId, px, py, zoom)
                 },
                 onSelectLayer = { layerId -> state.selectLayer(layerId) },
                 onEditLayer = { layerId -> state.openLayerEditor(layerId) },
+                onRefineCutout = { layerId -> state.openCutoutRefiner(layerId) },
                 onDeleteLayer = { layerId -> state.deleteLayer(layerId) },
                 onUpdateLayerTransform = { layerId, x, y, scale, rot ->
                     state.updateLayerTransformLive(layerId, x, y, scale, rot)
@@ -199,7 +204,10 @@ fun EditorScreen(
             when (state.activeSubEditor) {
                 SubEditorMode.GRID_ADJUST -> GridAdjustSubEditor(state = state)
                 SubEditorMode.TEXT -> TextSubEditor(state = state)
-                SubEditorMode.STICKER -> StickerSubEditor(state = state)
+                SubEditorMode.STICKER -> StickerSubEditor(
+                    state = state,
+                    onOpenRefine = { layerId -> state.openCutoutRefiner(layerId) },
+                )
                 SubEditorMode.PHOTO_CARD -> PhotoCardSubEditor(state = state)
                 else -> BottomDock(
                     state = state,
@@ -244,6 +252,32 @@ fun EditorScreen(
                 onChooseStatic = { state.confirmMotionChoice(asDynamic = false) },
                 onDismiss = { state.dismissMotionChoice() },
             )
+            SubEditorMode.RESET_CONFIRM -> ResetConfirmDialog(
+                onConfirm = { state.resetAll() },
+                onDismiss = { state.dismissResetConfirm() },
+            )
+            SubEditorMode.PHOTO_FRAME_PICK -> {
+                val asset = state.pendingPhotoCardAsset
+                PhotoFramePickerDialog(
+                    previewBitmap = asset?.let { assetStore.getThumbnail(it.id) },
+                    onSelectStyle = { style -> state.confirmPhotoFrameChoice(style) },
+                    onDismiss = { state.dismissPhotoFrameChoice() },
+                )
+            }
+            SubEditorMode.REFINE_CUTOUT -> {
+                val refine = state.pendingRefineData
+                if (refine != null) {
+                    SubjectRefineScreen(
+                        refineData = refine,
+                        onCancel = { state.dismissCutoutRefiner() },
+                        onComplete = { editedMask ->
+                            state.commitRefinedCutout(editedMask) {
+                                compositor.invalidateAssetCache()
+                            }
+                        },
+                    )
+                }
+            }
             else -> Unit
         }
 

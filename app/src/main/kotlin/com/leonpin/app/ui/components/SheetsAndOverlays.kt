@@ -1,16 +1,20 @@
 package com.leonpin.app.ui.components
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,7 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +58,7 @@ import com.leonpin.app.export.ExportFormat
 import com.leonpin.app.ui.ExportUiState
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
+import com.leonpin.core.model.PhotoCardStyle
 import kotlin.math.roundToInt
 
 @Composable
@@ -458,9 +465,9 @@ fun InfoDialog(onDismiss: () -> Unit) {
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    TipLine("1. 人物遮挡文字：点击底部图层队列选中文字，点「下移」即可让抠图主体盖在文字前面。")
-                    TipLine("2. 自由网格比例：点击「网格调整」，拖动画面上的绿色百分比胶囊或横/竖切分格子。")
-                    TipLine("3. 实况与动图：支持视频与安卓实况照片，单画布最多叠加 3 个动态素材，离线导出 MP4 / GIF。")
+                    TipLine("1. 拼图格手势：单指按住拖格互换位置，拖到画布顶部红色区删图；双指按住可缩放平移格内构图。")
+                    TipLine("2. 精修与遮挡：点抠图贴纸左上角铅笔 ✎ 可手动擦除/恢复边缘；在底栏点「下移」可做人物遮挡文字。")
+                    TipLine("3. 自由网格与光影：支持网格比例拖拽、4 种原片相框、全局暗角与背景虚化、实况导出 MP4 / GIF。")
                 }
 
                 Button(
@@ -484,6 +491,228 @@ private fun TipLine(text: String) {
         color = LeonPinColors.Ink,
         lineHeight = 16.sp,
     )
+}
+
+@Composable
+fun ResetConfirmDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = LeonPinColors.Surface,
+            shadowElevation = 10.dp,
+            border = BorderStroke(1.dp, LeonPinColors.Border),
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "重置画布",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = LeonPinColors.Ink,
+                )
+                Text(
+                    text = "将清空当前画布中的所有照片、抠图贴纸与文字图层，确定重置吗？",
+                    fontSize = 13.sp,
+                    color = LeonPinColors.InkSecondary,
+                    lineHeight = 19.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, LeonPinColors.Border),
+                    ) {
+                        Text("取消", color = LeonPinColors.Ink)
+                    }
+                    Button(
+                        onClick = onConfirm,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = LeonPinColors.Danger),
+                    ) {
+                        Text("确认重置", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PhotoFramePickerDialog(
+    previewBitmap: Bitmap?,
+    onSelectStyle: (PhotoCardStyle) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val frameStyles = listOf(
+        PhotoCardStyle.MINIMAL,
+        PhotoCardStyle.THIN_BORDER,
+        PhotoCardStyle.POLAROID,
+        PhotoCardStyle.FILM,
+    )
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = LeonPinColors.Surface,
+            shadowElevation = 12.dp,
+            border = BorderStroke(1.dp, LeonPinColors.Border),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "取消",
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onDismiss)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        fontSize = 13.sp,
+                        color = LeonPinColors.InkSecondary,
+                    )
+                    Text(
+                        text = "选择原片相框风格",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = LeonPinColors.Ink,
+                    )
+                    Spacer(modifier = Modifier.width(42.dp))
+                }
+
+                for (rowIdx in 0..1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        for (colIdx in 0..1) {
+                            val style = frameStyles[rowIdx * 2 + colIdx]
+                            PhotoFramePreviewCard(
+                                style = style,
+                                bitmap = previewBitmap,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectStyle(style) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoFramePreviewCard(
+    style: PhotoCardStyle,
+    bitmap: Bitmap?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(LeonPinColors.Backdrop)
+            .clickable(onClick = onClick)
+            .padding(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.88f),
+            contentAlignment = Alignment.Center,
+        ) {
+            val frameBg = when (style) {
+                PhotoCardStyle.MINIMAL -> Color.Transparent
+                PhotoCardStyle.THIN_BORDER -> Color(0xFFFDFDFB)
+                PhotoCardStyle.POLAROID -> Color(0xFFFAF9F4)
+                PhotoCardStyle.FILM -> Color(0xFF171A18)
+                PhotoCardStyle.NOW_PLAYING -> Color(0xFFF5F7F3)
+            }
+            val startEndPad = when (style) {
+                PhotoCardStyle.MINIMAL -> 0.dp
+                PhotoCardStyle.THIN_BORDER -> 6.dp
+                PhotoCardStyle.POLAROID -> 7.dp
+                PhotoCardStyle.FILM -> 12.dp
+                PhotoCardStyle.NOW_PLAYING -> 8.dp
+            }
+            val topPad = when (style) {
+                PhotoCardStyle.MINIMAL -> 0.dp
+                PhotoCardStyle.THIN_BORDER -> 6.dp
+                PhotoCardStyle.POLAROID -> 7.dp
+                PhotoCardStyle.FILM -> 7.dp
+                PhotoCardStyle.NOW_PLAYING -> 8.dp
+            }
+            val bottomPad = when (style) {
+                PhotoCardStyle.MINIMAL -> 0.dp
+                PhotoCardStyle.THIN_BORDER -> 6.dp
+                PhotoCardStyle.POLAROID -> 24.dp
+                PhotoCardStyle.FILM -> 12.dp
+                PhotoCardStyle.NOW_PLAYING -> 22.dp
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(if (style == PhotoCardStyle.MINIMAL) 8.dp else 4.dp))
+                    .background(frameBg)
+                    .then(
+                        if (style == PhotoCardStyle.THIN_BORDER || style == PhotoCardStyle.POLAROID) {
+                            Modifier.border(1.dp, LeonPinColors.Border, RoundedCornerShape(4.dp))
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(start = startEndPad, end = startEndPad, top = topPad, bottom = bottomPad),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = style.label,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(if (style == PhotoCardStyle.MINIMAL) 8.dp else 2.dp)),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(LeonPinColors.PrimarySoft),
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = style.label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = LeonPinColors.Ink,
+        )
+    }
 }
 
 @Composable

@@ -2,6 +2,7 @@ package com.leonpin.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,10 +33,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -43,11 +47,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -72,6 +78,13 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+private data class SlotDragFeedback(
+    val sourceSlotId: String,
+    val pointerPos: Offset,
+    val hoveredSlotId: String?,
+    val isOverDeleteZone: Boolean,
+)
+
 @Composable
 fun CanvasStage(
     doc: CanvasDocument,
@@ -88,9 +101,11 @@ fun CanvasStage(
     onReplaceSlot: (String) -> Unit,
     onResetSlotCrop: (String) -> Unit,
     onClearSlot: (String) -> Unit,
+    onSwapSlots: (String, String) -> Unit,
     onUpdateSlotTransform: (String, Float, Float, Float) -> Unit,
     onSelectLayer: (String) -> Unit,
     onEditLayer: (String) -> Unit,
+    onRefineCutout: (String) -> Unit,
     onDeleteLayer: (String) -> Unit,
     onUpdateLayerTransform: (String, Float, Float, Float, Float) -> Unit,
     onUpdateDividerRatio: (String, Float) -> Unit,
@@ -99,6 +114,7 @@ fun CanvasStage(
     modifier: Modifier = Modifier,
 ) {
     val resolvedGrid = remember(doc.splitRoot) { SplitTreeLayout.resolve(doc.splitRoot) }
+    var slotDrag by remember { mutableStateOf<SlotDragFeedback?>(null) }
 
     BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
@@ -169,9 +185,15 @@ fun CanvasStage(
                                     }
                                     hitLayer.id
                                 }
-                                latestSelectedLayerId != null -> latestSelectedLayerId
                                 else -> null
                             }
+
+                            val downSlotId = latestGrid.slots.firstOrNull { s ->
+                                nx in s.rect.left..s.rect.right && ny in s.rect.top..s.rect.bottom
+                            }?.slotId
+                            val downSlotHasMedia = downSlotId != null && latestDoc.slotMedia.containsKey(downSlotId)
+                            val deleteZonePx = with(density) { 64.dp.toPx() }
+                            var activeSlotDrag: SlotDragFeedback? = null
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -191,8 +213,8 @@ fun CanvasStage(
                                 val moveMag = hypot(pan.x, pan.y)
                                 totalMove += moveMag
 
-                                if (isMulti || abs(zoom - 1f) > 0.002f || abs(rot) > 0.05f || totalMove > 6f) {
-                                    if (activeLayerId != null) {
+                                if (activeLayerId != null) {
+                                    if (isMulti || abs(zoom - 1f) > 0.002f || abs(rot) > 0.05f || totalMove > 6f) {
                                         val layer = latestDoc.layers.firstOrNull { it.id == activeLayerId }
                                         if (layer != null) {
                                             val newX = layer.x + pan.x / canvasPxW
@@ -203,33 +225,69 @@ fun CanvasStage(
                                             didTransform = true
                                             event.changes.forEach { it.consume() }
                                         }
-                                    } else {
-                                        // Pan / zoom inside filled slot
-                                        val slotId = latestSelectedSlotId
-                                            ?: latestGrid.slots.firstOrNull { s ->
-                                                nx in s.rect.left..s.rect.right && ny in s.rect.top..s.rect.bottom
-                                            }?.slotId
-                                        val media = slotId?.let { latestDoc.slotMedia[it] }
-                                        if (slotId != null && media != null) {
-                                            if (slotId != latestSelectedSlotId) {
-                                                onSelectSlot(slotId)
-                                            }
-                                            val slotRect = latestGrid.slots.firstOrNull { it.slotId == slotId }?.rect
-                                            val sw = ((slotRect?.width ?: 1f) * canvasPxW).coerceAtLeast(1f)
-                                            val sh = ((slotRect?.height ?: 1f) * canvasPxH).coerceAtLeast(1f)
-                                            val nextZoom = if (isMulti) media.zoom * zoom else media.zoom
-                                            val nextPanX = media.panX + pan.x / sw
-                                            val nextPanY = media.panY + pan.y / sh
-                                            onUpdateSlotTransform(slotId, nextPanX, nextPanY, nextZoom)
-                                            didTransform = true
-                                            event.changes.forEach { it.consume() }
-                                        }
                                     }
                                     prevMultiTouch = prevMultiTouch || isMulti
+                                } else if (isMulti) {
+                                    // Pinple original gesture: 2 fingers pan & zoom inside filled slot
+                                    if (activeSlotDrag != null) {
+                                        activeSlotDrag = null
+                                        slotDrag = null
+                                    }
+                                    prevMultiTouch = true
+                                    val slotId = downSlotId ?: latestSelectedSlotId
+                                    val media = slotId?.let { latestDoc.slotMedia[it] }
+                                    if (slotId != null && media != null) {
+                                        if (slotId != latestSelectedSlotId) {
+                                            onSelectSlot(slotId)
+                                        }
+                                        val slotRect = latestGrid.slots.firstOrNull { it.slotId == slotId }?.rect
+                                        val sw = ((slotRect?.width ?: 1f) * canvasPxW).coerceAtLeast(1f)
+                                        val sh = ((slotRect?.height ?: 1f) * canvasPxH).coerceAtLeast(1f)
+                                        val nextZoom = media.zoom * zoom
+                                        val nextPanX = media.panX + pan.x / sw
+                                        val nextPanY = media.panY + pan.y / sh
+                                        onUpdateSlotTransform(slotId, nextPanX, nextPanY, nextZoom)
+                                        didTransform = true
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } else if (!prevMultiTouch && downSlotHasMedia && downSlotId != null && totalMove > 14f) {
+                                    // Pinple original gesture: 1 finger drag slot to swap or drag up to delete
+                                    val pos = pressed.first().position
+                                    val isOverDelete = pos.y <= deleteZonePx
+                                    val curNx = (pos.x / canvasPxW).coerceIn(0f, 1f)
+                                    val curNy = (pos.y / canvasPxH).coerceIn(0f, 1f)
+                                    val hoverSlot = if (isOverDelete) {
+                                        null
+                                    } else {
+                                        latestGrid.slots.firstOrNull { s ->
+                                            curNx in s.rect.left..s.rect.right && curNy in s.rect.top..s.rect.bottom
+                                        }?.slotId
+                                    }
+                                    val feedback = SlotDragFeedback(
+                                        sourceSlotId = downSlotId,
+                                        pointerPos = pos,
+                                        hoveredSlotId = hoverSlot,
+                                        isOverDeleteZone = isOverDelete,
+                                    )
+                                    activeSlotDrag = feedback
+                                    slotDrag = feedback
+                                    pressed.first().consume()
                                 }
                             }
 
-                            if (didTransform) {
+                            val finishedDrag = activeSlotDrag
+                            slotDrag = null
+
+                            if (finishedDrag != null) {
+                                if (finishedDrag.isOverDeleteZone) {
+                                    onClearSlot(finishedDrag.sourceSlotId)
+                                } else {
+                                    val targetId = finishedDrag.hoveredSlotId
+                                    if (targetId != null && targetId != finishedDrag.sourceSlotId) {
+                                        onSwapSlots(finishedDrag.sourceSlotId, targetId)
+                                    }
+                                }
+                            } else if (didTransform) {
                                 onGestureFinished()
                             } else if (totalMove < 10f && !prevMultiTouch) {
                                 // Clean tap
@@ -242,6 +300,9 @@ fun CanvasStage(
                                     }
                                 } else if (hitLayer != null) {
                                     onSelectLayer(hitLayer.id)
+                                } else if (latestSelectedLayerId != null) {
+                                    // Pinple click-through: tapping outside foreground layer releases it so user can operate background slots
+                                    onClearSelection()
                                 } else {
                                     val tappedSlot = latestGrid.slots.firstOrNull { s ->
                                         nx in s.rect.left..s.rect.right && ny in s.rect.top..s.rect.bottom
@@ -313,6 +374,36 @@ fun CanvasStage(
                         }
                     }
 
+                    // 2b. Slot swap hover highlight
+                    val dragState = slotDrag
+                    if (dragState != null) {
+                        for (slot in resolvedGrid.slots) {
+                            val left = slot.rect.left * size.width
+                            val top = slot.rect.top * size.height
+                            val w = slot.rect.width * size.width
+                            val h = slot.rect.height * size.height
+                            if (slot.slotId == dragState.sourceSlotId) {
+                                drawRect(
+                                    color = Color(0x551E2621),
+                                    topLeft = Offset(left, top),
+                                    size = Size(w, h),
+                                )
+                            } else if (slot.slotId == dragState.hoveredSlotId) {
+                                drawRect(
+                                    color = LeonPinColors.Primary.copy(alpha = 0.20f),
+                                    topLeft = Offset(left, top),
+                                    size = Size(w, h),
+                                )
+                                drawRect(
+                                    color = LeonPinColors.Primary,
+                                    topLeft = Offset(left + 3f, top + 3f),
+                                    size = Size((w - 6f).coerceAtLeast(1f), (h - 6f).coerceAtLeast(1f)),
+                                    style = Stroke(width = 4f, pathEffect = dashEffect),
+                                )
+                            }
+                        }
+                    }
+
                     // 3. Selected foreground layer dashed selection frame
                     val selectedLayer = if (!isGridAdjustMode) {
                         currentDoc.layers.firstOrNull { it.id == selectedLayerId }
@@ -373,8 +464,8 @@ fun CanvasStage(
                     }
                 }
 
-                // 5. Floating action pill for selected filled slot
-                if (!isGridAdjustMode && selectedLayerId == null && selectedSlotId != null) {
+                // 5. Floating action pill for selected filled slot (hidden while dragging)
+                if (!isGridAdjustMode && slotDrag == null && selectedLayerId == null && selectedSlotId != null) {
                     val slot = resolvedGrid.slots.firstOrNull { it.slotId == selectedSlotId }
                     if (slot != null && doc.slotMedia.containsKey(slot.slotId)) {
                         Surface(
@@ -412,6 +503,70 @@ fun CanvasStage(
                     }
                 }
 
+                // 5b. Pinple-style top delete drop zone & floating thumbnail while dragging a slot
+                val activeDrag = slotDrag
+                if (activeDrag != null) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp),
+                        shape = RoundedCornerShape(50),
+                        color = if (activeDrag.isOverDeleteZone) LeonPinColors.Danger else Color(0xDD1E2621),
+                        shadowElevation = 6.dp,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除照片",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (activeDrag.isOverDeleteZone) "松手删除该格照片" else "拖到此处删除 · 拖到他格互换",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    val dragThumb = doc.slotMedia[activeDrag.sourceSlotId]?.let {
+                        assetStore.getThumbnail(it.assetId)
+                    }
+                    if (dragThumb != null) {
+                        val thumbPx = with(density) { 68.dp.roundToPx() }
+                        Surface(
+                            modifier = Modifier
+                                .offset {
+                                    IntOffset(
+                                        (activeDrag.pointerPos.x - thumbPx / 2f).roundToInt(),
+                                        (activeDrag.pointerPos.y - thumbPx / 2f).roundToInt(),
+                                    )
+                                }
+                                .size(68.dp)
+                                .alpha(if (activeDrag.isOverDeleteZone) 0.55f else 0.92f),
+                            shape = RoundedCornerShape(14.dp),
+                            shadowElevation = 10.dp,
+                            border = BorderStroke(
+                                2.dp,
+                                if (activeDrag.isOverDeleteZone) LeonPinColors.Danger else LeonPinColors.Primary,
+                            ),
+                        ) {
+                            Image(
+                                bitmap = dragThumb.asImageBitmap(),
+                                contentDescription = "拖拽预览",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+
                 // 6. Floating delete (×) & edit (✎) badges for selected foreground layer
                 if (!isGridAdjustMode && selectedLayerId != null) {
                     val layer = doc.layers.firstOrNull { it.id == selectedLayerId }
@@ -438,9 +593,33 @@ fun CanvasStage(
                         val clampedTrX = trX.roundToInt().coerceIn(badgePx / 2, (canvasPxW - badgePx / 2).roundToInt())
                         val clampedTrY = trY.roundToInt().coerceIn(badgePx / 2, (canvasPxH - badgePx / 2).roundToInt())
 
+                        // Pinple convention: green edit/refine ✎ top-left, delete × top-right
+                        val isCutout = layer is CutoutStickerLayer
                         Surface(
                             modifier = Modifier
                                 .offset { IntOffset(clampedTlX - badgePx / 2, clampedTlY - badgePx / 2) }
+                                .size(28.dp)
+                                .clickable {
+                                    if (isCutout) onRefineCutout(layer.id) else onEditLayer(layer.id)
+                                },
+                            shape = CircleShape,
+                            color = LeonPinColors.Primary,
+                            shadowElevation = 3.dp,
+                            border = BorderStroke(1.5.dp, Color.White),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = if (isCutout) "精修主体" else "编辑图层",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        Surface(
+                            modifier = Modifier
+                                .offset { IntOffset(clampedTrX - badgePx / 2, clampedTrY - badgePx / 2) }
                                 .size(28.dp)
                                 .clickable { onDeleteLayer(layer.id) },
                             shape = CircleShape,
@@ -454,26 +633,6 @@ fun CanvasStage(
                                     contentDescription = "删除图层",
                                     tint = Color.White,
                                     modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-
-                        Surface(
-                            modifier = Modifier
-                                .offset { IntOffset(clampedTrX - badgePx / 2, clampedTrY - badgePx / 2) }
-                                .size(28.dp)
-                                .clickable { onEditLayer(layer.id) },
-                            shape = CircleShape,
-                            color = LeonPinColors.Primary,
-                            shadowElevation = 3.dp,
-                            border = BorderStroke(1.5.dp, Color.White),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "编辑图层",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(15.dp),
                                 )
                             }
                         }
@@ -629,7 +788,12 @@ private fun estimateLayerBoxPx(layer: LayerItem, canvasW: Float, canvasH: Float)
         }
         is PhotoCardLayer -> {
             val w = (base * layer.scale).coerceIn(84f, canvasW * 0.92f)
-            val h = if (layer.style == PhotoCardStyle.NOW_PLAYING) w * 1.28f else w * 1.08f
+            val h = when (layer.style) {
+                PhotoCardStyle.NOW_PLAYING -> w * 1.38f
+                PhotoCardStyle.POLAROID -> w * 1.22f
+                PhotoCardStyle.FILM -> w * 1.14f
+                else -> w * 1.06f
+            }
             w to h
         }
         is TextLayer -> {

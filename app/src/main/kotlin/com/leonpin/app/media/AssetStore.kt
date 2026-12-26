@@ -17,6 +17,12 @@ data class ExifInfo(
     val focalLength: String?,
 )
 
+data class CutoutRefineData(
+    val source: Bitmap,
+    val autoMask: Bitmap,
+    val currentMask: Bitmap,
+)
+
 data class LoadedAsset(
     val id: String,
     val isDynamic: Boolean,
@@ -95,6 +101,54 @@ class AssetStore(private val context: Context) {
     }
 
     fun getAsset(assetId: String): LoadedAsset? = assets[assetId]
+
+    fun putStaticCutoutWithRefineData(
+        assetId: String,
+        source: Bitmap,
+        autoMask: Bitmap,
+        croppedResult: Bitmap,
+        exif: ExifInfo? = null,
+    ): LoadedAsset {
+        val dir = assetDir(assetId).apply { mkdirs() }
+        writeBitmapToFile(File(dir, REFINE_SRC_FILE), ensureSoftwareArgb8888(source), useLossless = false)
+        writeBitmapToFile(File(dir, REFINE_AUTO_MASK_FILE), ensureSoftwareArgb8888(autoMask), useLossless = true)
+        writeBitmapToFile(File(dir, REFINE_CURRENT_MASK_FILE), ensureSoftwareArgb8888(autoMask), useLossless = true)
+        return putStaticBitmap(assetId = assetId, bitmap = croppedResult, isCutout = true, exif = exif)
+    }
+
+    fun loadRefineData(assetId: String): CutoutRefineData? {
+        val dir = assetDir(assetId)
+        val srcFile = File(dir, REFINE_SRC_FILE)
+        val autoFile = File(dir, REFINE_AUTO_MASK_FILE)
+        val curFile = File(dir, REFINE_CURRENT_MASK_FILE)
+        if (!srcFile.exists() || !autoFile.exists()) return null
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val src = BitmapFactory.decodeFile(srcFile.absolutePath, opts) ?: return null
+        val auto = BitmapFactory.decodeFile(autoFile.absolutePath, opts) ?: return null
+        val cur = if (curFile.exists()) {
+            BitmapFactory.decodeFile(curFile.absolutePath, opts) ?: auto.copy(Bitmap.Config.ARGB_8888, true)
+        } else {
+            auto.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        return CutoutRefineData(source = src, autoMask = auto, currentMask = cur)
+    }
+
+    fun saveRefinedCutout(
+        assetId: String,
+        editedMask: Bitmap,
+        croppedResult: Bitmap,
+    ): LoadedAsset? {
+        val existing = assets[assetId] ?: return null
+        val dir = assetDir(assetId).apply { mkdirs() }
+        writeBitmapToFile(File(dir, REFINE_CURRENT_MASK_FILE), ensureSoftwareArgb8888(editedMask), useLossless = true)
+        val safeCropped = ensureSoftwareArgb8888(croppedResult)
+        writeFrameToDisk(assetId, 0, safeCropped, useLossless = true)
+        ramCache.put(frameKey(assetId, 0), safeCropped)
+        thumbnails[assetId] = createThumbnail(safeCropped)
+        val updated = existing.copy(width = safeCropped.width, height = safeCropped.height)
+        assets[assetId] = updated
+        return updated
+    }
 
     fun putStaticBitmap(
         assetId: String,
@@ -180,7 +234,14 @@ class AssetStore(private val context: Context) {
     ) {
         val dir = assetDir(assetId)
         if (!dir.exists()) dir.mkdirs()
-        val file = frameFile(assetId, frameIndex)
+        writeBitmapToFile(frameFile(assetId, frameIndex), bitmap, useLossless)
+    }
+
+    private fun writeBitmapToFile(
+        file: File,
+        bitmap: Bitmap,
+        useLossless: Boolean,
+    ) {
         FileOutputStream(file).use { out ->
             if (useLossless) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -212,6 +273,9 @@ class AssetStore(private val context: Context) {
 
     companion object {
         private const val THUMBNAIL_MAX_DIM = 240
+        private const val REFINE_SRC_FILE = "refine_src.img"
+        private const val REFINE_AUTO_MASK_FILE = "refine_auto_mask.img"
+        private const val REFINE_CURRENT_MASK_FILE = "refine_mask.img"
 
         private fun computeCacheBudgetKb(): Int {
             val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()

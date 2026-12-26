@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GridView
@@ -44,10 +45,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -313,9 +317,17 @@ private fun CollageTabContent(
                         enabled = selectedIndex in 0 until doc.layers.lastIndex,
                         onClick = { state.moveLayerUp(selectedLayer.id) },
                     )
+                    if (selectedLayer is CutoutStickerLayer && !selectedLayer.isDynamic) {
+                        LayerInlineAction(
+                            icon = Icons.Rounded.Brush,
+                            label = "精修",
+                            enabled = true,
+                            onClick = { state.openCutoutRefiner(selectedLayer.id) },
+                        )
+                    }
                     LayerInlineAction(
                         icon = Icons.Rounded.Edit,
-                        label = "编辑",
+                        label = if (selectedLayer is CutoutStickerLayer) "特效" else "编辑",
                         enabled = true,
                         onClick = { state.openLayerEditor(selectedLayer.id) },
                     )
@@ -503,6 +515,85 @@ private fun StyleTabContent(state: EditorViewModel) {
                         selected = doc.background == bg,
                         onClick = { state.setBackground(bg) },
                     )
+                }
+            }
+        }
+
+        StyleSubTab.LIGHTING -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("暗角", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
+                    Slider(
+                        value = doc.vignetteIntensity,
+                        onValueChange = { state.setVignetteIntensityLive(it) },
+                        onValueChangeFinished = { state.commitLightingChanges() },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.weight(1f).height(28.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = LeonPinColors.Primary,
+                            activeTrackColor = LeonPinColors.Primary,
+                            inactiveTrackColor = LeonPinColors.Border,
+                        ),
+                    )
+                    Text(
+                        text = "${(doc.vignetteIntensity * 100f).roundToInt()}%",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LeonPinColors.Ink,
+                        modifier = Modifier.width(36.dp),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("背景虚化", fontSize = 12.sp, color = LeonPinColors.InkSecondary, modifier = Modifier.width(54.dp))
+                    Slider(
+                        value = doc.backgroundBlurIntensity,
+                        onValueChange = { state.setBackgroundBlurIntensityLive(it) },
+                        onValueChangeFinished = { state.commitLightingChanges() },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.weight(1f).height(28.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = LeonPinColors.Primary,
+                            activeTrackColor = LeonPinColors.Primary,
+                            inactiveTrackColor = LeonPinColors.Border,
+                        ),
+                    )
+                    Text(
+                        text = "${(doc.backgroundBlurIntensity * 100f).roundToInt()}%",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LeonPinColors.Ink,
+                        modifier = Modifier.width(36.dp),
+                    )
+                }
+
+                if (doc.vignetteIntensity > 0f || doc.backgroundBlurIntensity > 0f) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Text(
+                            text = "归零光影",
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { state.resetLighting() }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LeonPinColors.Primary,
+                        )
+                    }
                 }
             }
         }

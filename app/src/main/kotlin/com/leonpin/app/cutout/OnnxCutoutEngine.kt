@@ -15,6 +15,12 @@ import java.nio.FloatBuffer
 import java.util.Collections
 import kotlin.math.hypot
 
+data class CutoutBundle(
+    val source: Bitmap,
+    val autoMask: Bitmap,
+    val croppedResult: Bitmap,
+)
+
 class OnnxCutoutEngine(private val context: Context) {
 
     private val sessionLock = Any()
@@ -26,25 +32,18 @@ class OnnxCutoutEngine(private val context: Context) {
     private var inputName: String? = null
     private var modelUnavailable = false
 
-    suspend fun cutoutBitmap(source: Bitmap): Bitmap = withContext(Dispatchers.Default) {
+    suspend fun cutoutBitmap(source: Bitmap): Bitmap =
+        cutoutBitmapWithMask(source).croppedResult
+
+    suspend fun cutoutBitmapWithMask(source: Bitmap): CutoutBundle = withContext(Dispatchers.Default) {
         val working = prepareWorkingBitmap(source, MAX_SINGLE_DIM)
-        val (masked, bounds) = runMaskOnWorkingBitmap(working)
-        val finalBounds = bounds ?: CropBounds(0, 0, masked.width, masked.height)
-        if (finalBounds.left == 0 &&
-            finalBounds.top == 0 &&
-            finalBounds.right == masked.width &&
-            finalBounds.bottom == masked.height
-        ) {
-            masked
-        } else {
-            Bitmap.createBitmap(
-                masked,
-                finalBounds.left,
-                finalBounds.top,
-                finalBounds.width,
-                finalBounds.height,
-            )
-        }
+        val autoMask = generateAlphaMask(working)
+        val cropped = composeCutoutFromMask(working, autoMask)
+        CutoutBundle(
+            source = working,
+            autoMask = autoMask,
+            croppedResult = cropped,
+        )
     }
 
     suspend fun cutoutFrames(
@@ -157,6 +156,67 @@ class OnnxCutoutEngine(private val context: Context) {
             tmp.delete()
         }
         return target
+    }
+
+    private fun generateAlphaMask(working: Bitmap): Bitmap {
+        val rawMask = runOnnxInference(working)
+        val normMask = rawMask?.let { CutoutMath.normalizeMask(it) }
+        val w = working.width
+        val h = working.height
+
+        if (normMask != null && normMask.size >= MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) {
+            val maskPixels320 = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) { idx ->
+                val a = CutoutMath.featherAlpha(normMask[idx])
+                (a shl 24) or 0x00FFFFFF
+            }
+            val mask320 = Bitmap.createBitmap(
+                maskPixels320,
+                MODEL_INPUT_SIZE,
+                MODEL_INPUT_SIZE,
+                Bitmap.Config.ARGB_8888,
+            )
+            val upscaledMask = if (w == MODEL_INPUT_SIZE && h == MODEL_INPUT_SIZE) {
+                mask320
+            } else {
+                Bitmap.createScaledBitmap(mask320, w, h, true).also {
+                    mask320.recycle()
+                }
+            }
+            val maskPixels = IntArray(w * h)
+            upscaledMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
+            if (CutoutMath.computeForegroundBounds(maskPixels, w, h) != null) {
+                return upscaledMask
+            }
+            upscaledMask.recycle()
+        }
+        return createCenterEllipseMask(w, h)
+    }
+
+    private fun createCenterEllipseMask(w: Int, h: Int): Bitmap {
+        val out = IntArray(w * h)
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val rx = (w * 0.44f).coerceAtLeast(1f)
+        val ry = (h * 0.44f).coerceAtLeast(1f)
+        for (y in 0 until h) {
+            val dy = (y - cy) / ry
+            val row = y * w
+            for (x in 0 until w) {
+                val dx = (x - cx) / rx
+                val dist = hypot(dx, dy)
+                val alphaFactor = when {
+                    dist <= 0.88f -> 1f
+                    dist >= 1.0f -> 0f
+                    else -> {
+                        val t = (1f - dist) / 0.12f
+                        t * t * (3f - 2f * t)
+                    }
+                }
+                val a = (255f * alphaFactor).toInt().coerceIn(0, 255)
+                out[row + x] = (a shl 24) or 0x00FFFFFF
+            }
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun runMaskOnWorkingBitmap(working: Bitmap): Pair<Bitmap, CropBounds?> {
@@ -319,5 +379,40 @@ class OnnxCutoutEngine(private val context: Context) {
         private const val MODEL_INPUT_SIZE = 320
         private const val MAX_SINGLE_DIM = 1440
         private const val MAX_DYNAMIC_DIM = 720
+
+        fun composeCutoutFromMask(source: Bitmap, mask: Bitmap): Bitmap {
+            val w = source.width
+            val h = source.height
+            val alignedMask = if (mask.width == w && mask.height == h) {
+                mask
+            } else {
+                Bitmap.createScaledBitmap(mask, w, h, true)
+            }
+            val srcPixels = IntArray(w * h)
+            val maskPixels = IntArray(w * h)
+            source.getPixels(srcPixels, 0, w, 0, 0, w, h)
+            alignedMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
+            if (alignedMask !== mask) alignedMask.recycle()
+
+            val outPixels = IntArray(w * h)
+            for (i in outPixels.indices) {
+                val maskAlpha = (maskPixels[i] ushr 24) and 0xFF
+                val srcAlpha = (srcPixels[i] ushr 24) and 0xFF
+                val combinedAlpha = (srcAlpha * maskAlpha) / 255
+                outPixels[i] = (combinedAlpha shl 24) or (srcPixels[i] and 0x00FFFFFF)
+            }
+
+            val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            full.setPixels(outPixels, 0, w, 0, 0, w, h)
+            val bounds = CutoutMath.computeForegroundBounds(outPixels, w, h)
+                ?: CropBounds(0, 0, w, h)
+            return if (bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h) {
+                full
+            } else {
+                Bitmap.createBitmap(full, bounds.left, bounds.top, bounds.width, bounds.height).also {
+                    full.recycle()
+                }
+            }
+        }
     }
 }

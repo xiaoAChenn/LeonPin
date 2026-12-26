@@ -475,7 +475,10 @@ private enum class StickerEditorTab(val label: String) {
 }
 
 @Composable
-fun StickerSubEditor(state: EditorViewModel) {
+fun StickerSubEditor(
+    state: EditorViewModel,
+    onOpenRefine: (String) -> Unit,
+) {
     val layer = state.selectedLayer() as? CutoutStickerLayer ?: run {
         state.confirmSubEditor()
         return
@@ -493,13 +496,38 @@ fun StickerSubEditor(state: EditorViewModel) {
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StickerEditorTab.entries.forEach { tab ->
-                    PillOption(
-                        label = tab.label,
-                        selected = activeTab == tab,
-                        onClick = { activeTab = tab },
-                    )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StickerEditorTab.entries.forEach { tab ->
+                        PillOption(
+                            label = tab.label,
+                            selected = activeTab == tab,
+                            onClick = { activeTab = tab },
+                        )
+                    }
+                }
+                if (!layer.isDynamic) {
+                    Surface(
+                        modifier = Modifier.clickable {
+                            state.confirmSubEditor()
+                            onOpenRefine(layer.id)
+                        },
+                        shape = RoundedCornerShape(50),
+                        color = LeonPinColors.PrimarySoft,
+                        border = BorderStroke(1.dp, LeonPinColors.Primary.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = "精修主体",
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LeonPinColors.Primary,
+                        )
+                    }
                 }
             }
 
@@ -653,7 +681,12 @@ fun PhotoCardSubEditor(state: EditorViewModel) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     PhotoCardStyle.entries.forEach { style ->
                         PillOption(
                             label = style.label,
@@ -665,9 +698,10 @@ fun PhotoCardSubEditor(state: EditorViewModel) {
                     }
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text("阴影", fontSize = 12.sp, color = LeonPinColors.Ink)
                     Switch(
