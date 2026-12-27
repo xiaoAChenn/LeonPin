@@ -304,9 +304,10 @@ class EditorViewModel(
             slotId in validSlots && assetStore.getAsset(media.assetId) != null
         }
         val keptWallItems = raw.wallMode.items.mapNotNull { item ->
+            val liveId = item.liveAssetId
             if (assetStore.getAsset(item.thumbAssetId) == null) {
                 null
-            } else if (item.liveAssetId != null && assetStore.getAsset(item.liveAssetId) == null) {
+            } else if (liveId != null && assetStore.getAsset(liveId) == null) {
                 item.copy(liveAssetId = null, isDynamic = false, frameCount = 1)
             } else {
                 item

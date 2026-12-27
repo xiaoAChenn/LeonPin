@@ -482,8 +482,10 @@ class DraftStore(context: Context) {
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 val itObj = arr.optJSONObject(i) ?: continue
-                val id = itObj.optString("id", "").ifBlank { continue }
-                val thumbAssetId = itObj.optString("thumbAssetId", "").ifBlank { continue }
+                val id = itObj.optString("id", "")
+                if (id.isBlank()) continue
+                val thumbAssetId = itObj.optString("thumbAssetId", "")
+                if (thumbAssetId.isBlank()) continue
                 val liveAssetId = if (itObj.has("liveAssetId") && !itObj.isNull("liveAssetId")) {
                     itObj.optString("liveAssetId", "").takeIf { it.isNotBlank() }
                 } else null
