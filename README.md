@@ -40,8 +40,8 @@
 ## 快速安装 / Download
 
 前往 [**Releases 页面**](https://github.com/xiaoAChenn/LeonPin/releases/latest) 直接下载安装：
-- **绝大多数现代安卓手机**：下载 `LeonPin-v*-arm64-v8a.apk`（约 38 MB，推荐）
-- **模拟器或其他架构设备**：下载 `LeonPin-v*-universal.apk`
+- **绝大多数现代安卓手机**：下载 `LeonPin-v*-arm64-v8a.apk`（**仅约 11.6 MB**，R8 压缩与固定签名，支持后续版本直接覆盖升级，推荐）
+- **x86_64 模拟器或平板设备**：下载 `LeonPin-v*-x86_64.apk`（约 12.4 MB）
 
 > 安装包已内置开源离线抠图模型 `u2netp.onnx`，**无需 Google Play 服务、无需联网、无广告无订阅**。
 
