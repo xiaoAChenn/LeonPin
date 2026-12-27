@@ -159,9 +159,9 @@ class MediaImportService(
 
             if (allowLiveHere) {
                 val frames = if (isVideo) {
-                    extractFramesFromVideoUri(uri) {}
+                    extractFramesFromVideoUri(uri, maxDim = MAX_WALL_DYNAMIC_DIM) {}
                 } else {
-                    extractFramesFromMp4Bytes(mp4Bytes!!) {}
+                    extractFramesFromMp4Bytes(mp4Bytes!!, maxDim = MAX_WALL_DYNAMIC_DIM) {}
                 }
                 if (frames.size > 1) {
                     val liveId = generateAssetId()
@@ -543,12 +543,13 @@ class MediaImportService(
 
     private fun extractFramesFromVideoUri(
         uri: Uri,
+        maxDim: Int = MAX_DYNAMIC_DIM,
         onProgress: (Float) -> Unit,
     ): List<Bitmap> {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
-            sampleFrames(retriever, onProgress)
+            sampleFrames(retriever, maxDim, onProgress)
         } catch (_: Throwable) {
             emptyList()
         } finally {
@@ -580,6 +581,7 @@ class MediaImportService(
 
     private fun extractFramesFromMp4Bytes(
         mp4Bytes: ByteArray,
+        maxDim: Int = MAX_DYNAMIC_DIM,
         onProgress: (Float) -> Unit,
     ): List<Bitmap> {
         val tempFile = File.createTempFile("leonpin_motion_", ".mp4", context.cacheDir)
@@ -587,7 +589,7 @@ class MediaImportService(
         return try {
             FileOutputStream(tempFile).use { it.write(mp4Bytes) }
             retriever.setDataSource(tempFile.absolutePath)
-            sampleFrames(retriever, onProgress)
+            sampleFrames(retriever, maxDim, onProgress)
         } catch (_: Throwable) {
             emptyList()
         } finally {
@@ -598,6 +600,7 @@ class MediaImportService(
 
     private fun sampleFrames(
         retriever: MediaMetadataRetriever,
+        maxDim: Int = MAX_DYNAMIC_DIM,
         onProgress: (Float) -> Unit,
     ): List<Bitmap> {
         val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
@@ -613,7 +616,7 @@ class MediaImportService(
         val frames = ArrayList<Bitmap>(targetCount)
         for (i in 0 until targetCount) {
             val timeUs = (i.toLong() * clipMs * 1000L) / targetCount.toLong()
-            val frame = retrieveScaledFrame(retriever, timeUs, MAX_DYNAMIC_DIM)
+            val frame = retrieveScaledFrame(retriever, timeUs, maxDim)
             if (frame != null) {
                 frames.add(frame)
             }
@@ -696,6 +699,7 @@ class MediaImportService(
         private const val MAX_CUTOUT_STATIC_DIM = 1440
         private const val MAX_TEXT_FILL_DIM = 480
         private const val MAX_WALL_THUMB_DIM = 256
+        private const val MAX_WALL_DYNAMIC_DIM = 360
         private const val MAX_DYNAMIC_DIM = 720
         private const val MAX_DYNAMIC_FRAMES = 36
     }

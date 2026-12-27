@@ -15,6 +15,7 @@ import com.leonpin.app.export.ExportResult
 import com.leonpin.app.export.MediaExporter
 import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.CutoutRefineData
+import com.leonpin.app.media.DraftStore
 import com.leonpin.app.media.DynamicCutoutRefineData
 import com.leonpin.app.media.ExifInfo
 import com.leonpin.app.media.LoadedAsset
@@ -55,6 +56,7 @@ import com.leonpin.core.text.HarmonyPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -117,6 +119,7 @@ class EditorViewModel(
     private val assetStore: AssetStore,
     private val mediaImportService: MediaImportService,
     private val exporter: MediaExporter,
+    private val draftStore: DraftStore? = null,
 ) {
     private val undoStack = UndoStack(CanvasDocument())
 
@@ -195,17 +198,42 @@ class EditorViewModel(
     private var hasAutoFilledExif = false
     private var toastJob: Job? = null
     private var exportJob: Job? = null
+    private var playbackJob: Job? = null
+    private var draftSaveJob: Job? = null
+    private var pruneJob: Job? = null
+    private var isForegroundActive = false
+    private var hasPendingDraftSave = false
+    private var hasUserMutated = false
+    @Volatile
+    private var lastProgressPushNs: Long = 0L
 
     init {
-        startPlaybackLoop()
+        restoreDraftIfAvailable()
     }
 
-    private fun startPlaybackLoop() {
-        scope.launch {
+    fun setForegroundActive(active: Boolean) {
+        if (isForegroundActive == active) return
+        isForegroundActive = active
+        if (active) {
+            ensurePlaybackLoop()
+        } else {
+            playbackJob?.cancel()
+            playbackJob = null
+            flushDraftIfPending()
+        }
+    }
+
+    private fun ensurePlaybackLoop() {
+        if (!isForegroundActive || playbackJob?.isActive == true) return
+        playbackJob = scope.launch {
             val frameIntervalMs = (1000L / TARGET_DYNAMIC_FPS).coerceAtLeast(50L)
-            while (isActive) {
+            while (isActive && isForegroundActive) {
                 delay(frameIntervalMs)
-                if (isPlayingAnimation && doc.hasAnyAnimation() && busyMessage == null) {
+                if (isPlayingAnimation &&
+                    doc.hasAnyAnimation() &&
+                    busyMessage == null &&
+                    activeSubEditor != SubEditorMode.REFINE_CUTOUT
+                ) {
                     val total = effectiveTotalFrames()
                     if (total > 1) {
                         currentFrame = (currentFrame + 1) % total
@@ -213,6 +241,162 @@ class EditorViewModel(
                 }
             }
         }
+    }
+
+    private fun resetProgressThrottle() {
+        lastProgressPushNs = 0L
+    }
+
+    private fun updateBusyProgressThrottled(
+        progress: Float,
+        message: String? = null,
+        force: Boolean = false,
+    ) {
+        val now = System.nanoTime()
+        if (!force && progress < 0.99f && now - lastProgressPushNs < PROGRESS_THROTTLE_NS) {
+            return
+        }
+        lastProgressPushNs = now
+        busyProgress = progress.coerceIn(0f, 1f)
+        if (message != null) {
+            busyMessage = message
+        }
+    }
+
+    private fun updateExportProgressThrottled(format: ExportFormat, progress: Float) {
+        val now = System.nanoTime()
+        if (progress < 0.99f && now - lastProgressPushNs < PROGRESS_THROTTLE_NS) {
+            return
+        }
+        lastProgressPushNs = now
+        exportState = ExportUiState.Exporting(format = format, progress = progress.coerceIn(0f, 1f))
+    }
+
+    private fun restoreDraftIfAvailable() {
+        val store = draftStore ?: return
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { store.load() } ?: return@launch
+            if (hasUserMutated || busyMessage != null) return@launch
+            val restoredCount = withContext(Dispatchers.IO) {
+                assetStore.restoreMetadataJson(saved.assetMetadataJson)
+            }
+            if (restoredCount <= 0 || hasUserMutated || busyMessage != null) return@launch
+            val sanitized = sanitizeRestoredDocument(saved.document)
+            val hasContent = sanitized.slotMedia.isNotEmpty() ||
+                sanitized.wallMode.items.isNotEmpty() ||
+                sanitized.layers.isNotEmpty()
+            if (!hasContent) return@launch
+
+            undoStack.reset(sanitized)
+            doc = sanitized
+            canUndo = false
+            selectedLayerId = null
+            selectedSlotId = null
+            currentFrame = 0
+            assetVersion += 1
+            showToast("已恢复上次未完成作品")
+        }
+    }
+
+    private fun sanitizeRestoredDocument(raw: CanvasDocument): CanvasDocument {
+        val validSlots = SplitTreeLayout.resolve(raw.splitRoot).slots.map { it.slotId }.toSet()
+        val keptSlots = raw.slotMedia.filter { (slotId, media) ->
+            slotId in validSlots && assetStore.getAsset(media.assetId) != null
+        }
+        val keptWallItems = raw.wallMode.items.mapNotNull { item ->
+            if (assetStore.getAsset(item.thumbAssetId) == null) {
+                null
+            } else if (item.liveAssetId != null && assetStore.getAsset(item.liveAssetId) == null) {
+                item.copy(liveAssetId = null, isDynamic = false, frameCount = 1)
+            } else {
+                item
+            }
+        }
+        val keptLayers = raw.layers.mapNotNull { layer ->
+            when (layer) {
+                is CutoutStickerLayer ->
+                    if (assetStore.getAsset(layer.assetId) != null) layer else null
+                is PhotoCardLayer ->
+                    if (assetStore.getAsset(layer.assetId) != null) layer else null
+                is TextLayer -> {
+                    val keptFillIds = layer.fillPhotoAssetIds.filter { assetStore.getAsset(it) != null }
+                    if (keptFillIds.size == layer.fillPhotoAssetIds.size) {
+                        layer
+                    } else {
+                        layer.copy(
+                            fillPhotoAssetIds = keptFillIds,
+                            fillMode = if (layer.fillMode == TextFillMode.PHOTO_FILL && keptFillIds.isEmpty()) {
+                                TextFillMode.SOLID
+                            } else {
+                                layer.fillMode
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        return raw.copy(
+            slotMedia = keptSlots,
+            layers = keptLayers,
+            wallMode = raw.wallMode.copy(items = keptWallItems),
+        )
+    }
+
+    private fun scheduleDraftSave() {
+        val store = draftStore ?: return
+        hasPendingDraftSave = true
+        draftSaveJob?.cancel()
+        draftSaveJob = scope.launch {
+            delay(DRAFT_SAVE_DEBOUNCE_MS)
+            persistDraftNow(store)
+        }
+    }
+
+    fun flushDraftIfPending() {
+        val store = draftStore ?: return
+        if (!hasPendingDraftSave) return
+        draftSaveJob?.cancel()
+        draftSaveJob = scope.launch {
+            persistDraftNow(store)
+        }
+    }
+
+    private suspend fun persistDraftNow(store: DraftStore) {
+        val snapshotDoc = doc
+        hasPendingDraftSave = false
+        withContext(NonCancellable + Dispatchers.IO) {
+            val metaJson = assetStore.exportMetadataJson()
+            store.save(snapshotDoc, metaJson)
+        }
+    }
+
+    private fun collectActiveAssetIds(): Set<String> {
+        val docs = buildList {
+            addAll(undoStack.allStates())
+            add(doc)
+            subEditorSnapshot?.let { add(it) }
+        }
+        val ids = LinkedHashSet(DraftStore.collectReferencedAssetIds(docs))
+        pendingPhotoCardAsset?.id?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+        return ids
+    }
+
+    private fun scheduleOrphanAssetPrune() {
+        pruneJob?.cancel()
+        pruneJob = scope.launch {
+            delay(ORPHAN_PRUNE_DELAY_MS)
+            if (busyMessage != null || activeSubEditor == SubEditorMode.REFINE_CUTOUT) return@launch
+            val activeIds = collectActiveAssetIds()
+            withContext(Dispatchers.IO) {
+                assetStore.pruneUnusedAssets(activeIds)
+            }
+        }
+    }
+
+    companion object {
+        private const val PROGRESS_THROTTLE_NS = 50_000_000L
+        private const val DRAFT_SAVE_DEBOUNCE_MS = 600L
+        private const val ORPHAN_PRUNE_DELAY_MS = 1500L
     }
 
     fun effectiveTotalFrames(): Int {
@@ -238,17 +422,21 @@ class EditorViewModel(
 
     private fun commitDoc(newDoc: CanvasDocument) {
         if (newDoc == doc) return
+        hasUserMutated = true
         undoStack.push(newDoc)
         doc = newDoc
         canUndo = undoStack.canUndo
+        scheduleDraftSave()
     }
 
     private fun previewDoc(newDoc: CanvasDocument) {
+        hasUserMutated = true
         doc = newDoc
     }
 
     fun undo() {
         if (!undoStack.canUndo) return
+        hasUserMutated = true
         val restored = undoStack.undo()
         doc = restored
         canUndo = undoStack.canUndo
@@ -263,6 +451,7 @@ class EditorViewModel(
             selectedSlotId = null
         }
         currentFrame = 0
+        scheduleDraftSave()
     }
 
     fun requestResetConfirm() {
@@ -277,6 +466,10 @@ class EditorViewModel(
     }
 
     fun resetAll() {
+        draftSaveJob?.cancel()
+        pruneJob?.cancel()
+        hasPendingDraftSave = false
+        hasUserMutated = true
         val fresh = CanvasDocument(
             template = doc.template,
             splitRoot = SplitTreeLayout.preset(doc.template),
@@ -289,9 +482,14 @@ class EditorViewModel(
         selectedSlotId = null
         activeSubEditor = SubEditorMode.NONE
         subEditorSnapshot = null
+        pendingPhotoCardAsset = null
         showAddLayerMenu = false
         hasAutoFilledExif = false
         currentFrame = 0
+        scope.launch(Dispatchers.IO) {
+            draftStore?.clear()
+            assetStore.pruneUnusedAssets(emptySet())
+        }
         showToast("画布已重置")
     }
 
@@ -314,6 +512,9 @@ class EditorViewModel(
             previewDoc(next)
         } else {
             commitDoc(next)
+            if (keptMedia.size < doc.slotMedia.size) {
+                scheduleOrphanAssetPrune()
+            }
         }
     }
 
@@ -385,8 +586,10 @@ class EditorViewModel(
 
     fun commitGestureChanges() {
         if (doc != undoStack.current && activeSubEditor == SubEditorMode.NONE) {
+            hasUserMutated = true
             undoStack.push(doc)
             canUndo = undoStack.canUndo
+            scheduleDraftSave()
         }
     }
 
@@ -400,6 +603,7 @@ class EditorViewModel(
         if (!doc.slotMedia.containsKey(slotId)) return
         commitDoc(doc.copy(slotMedia = doc.slotMedia - slotId))
         selectedSlotId = null
+        scheduleOrphanAssetPrune()
         showToast("已移除该格照片")
     }
 
@@ -492,6 +696,7 @@ class EditorViewModel(
         activeSubEditor = SubEditorMode.NONE
 
         scope.launch {
+            resetProgressThrottle()
             busyMessage = "正在跨帧传播并合成动图..."
             busyProgress = 0.05f
             try {
@@ -509,11 +714,11 @@ class EditorViewModel(
                         maskWidth = refine.maskWidth,
                         maskHeight = refine.maskHeight,
                         onProgress = { done, total ->
-                            scope.launch(Dispatchers.Main) {
-                                val frac = done.toFloat() / total.coerceAtLeast(1)
-                                busyProgress = 0.15f + frac * 0.80f
-                                busyMessage = "正在合成精修动图 ($done/$total)..."
-                            }
+                            val frac = done.toFloat() / total.coerceAtLeast(1)
+                            updateBusyProgressThrottled(
+                                progress = 0.15f + frac * 0.80f,
+                                message = "正在合成精修动图 ($done/$total)...",
+                            )
                         },
                     )
                     assetStore.saveDynamicRefinedCutout(
@@ -526,6 +731,7 @@ class EditorViewModel(
                 assetVersion += 1
                 isPlayingAnimation = true
                 currentFrame = 0
+                scheduleDraftSave()
                 showToast(
                     if (keyframeDeltas.isEmpty()) "已恢复自动时序抠图" else "动态精修已应用 (${keyframeDeltas.size} 关键帧)",
                 )
@@ -563,6 +769,7 @@ class EditorViewModel(
                 }
                 onCacheInvalidated()
                 assetVersion += 1
+                scheduleDraftSave()
                 showToast("主体精修已应用")
             } catch (t: Throwable) {
                 showToast("精修保存失败：${t.message ?: "请重试"}")
@@ -600,6 +807,7 @@ class EditorViewModel(
         if (activeSubEditor == SubEditorMode.PHOTO_FRAME_PICK) {
             activeSubEditor = SubEditorMode.NONE
         }
+        scheduleOrphanAssetPrune()
     }
 
     fun openLayerEditor(layerId: String) {
@@ -642,6 +850,7 @@ class EditorViewModel(
                 subEditorSnapshot = null
             }
         }
+        scheduleOrphanAssetPrune()
     }
 
     /** Moves layer toward front (higher z-index). */
@@ -721,8 +930,11 @@ class EditorViewModel(
         subEditorSnapshot = null
         activeSubEditor = SubEditorMode.NONE
         if (baseline != null && doc != baseline) {
+            hasUserMutated = true
             undoStack.push(doc)
             canUndo = undoStack.canUndo
+            scheduleDraftSave()
+            scheduleOrphanAssetPrune()
         }
     }
 
@@ -790,14 +1002,13 @@ class EditorViewModel(
         val layerId = selectedLayerId ?: return
         if (uris.isEmpty() || busyMessage != null) return
         scope.launch {
+            resetProgressThrottle()
             busyMessage = "正在装填 ${uris.size} 张笔画照片..."
             busyProgress = 0.05f
             try {
                 val ids = withContext(Dispatchers.IO) {
                     mediaImportService.importTextFillPhotos(uris) { p ->
-                        scope.launch(Dispatchers.Main) {
-                            busyProgress = 0.05f + p * 0.90f
-                        }
+                        updateBusyProgressThrottled(0.05f + p * 0.90f)
                     }
                 }
                 if (ids.isNotEmpty()) {
@@ -853,6 +1064,7 @@ class EditorViewModel(
     fun clearWallPhotos() {
         if (doc.wallMode.items.isEmpty()) return
         commitDoc(doc.copy(wallMode = WallModeConfig(enabled = true)))
+        scheduleOrphanAssetPrune()
         showToast("已清空自由拼图墙")
     }
 
@@ -869,6 +1081,7 @@ class EditorViewModel(
         val existingLive = existingItems.count { it.isDynamic }
 
         scope.launch {
+            resetProgressThrottle()
             busyMessage = "正在导入自由拼图墙 (0/${toImport.size})..."
             busyProgress = 0.02f
             try {
@@ -878,11 +1091,11 @@ class EditorViewModel(
                         keepLive = keepLive,
                         existingLiveCount = existingLive,
                         onProgress = { p ->
-                            scope.launch(Dispatchers.Main) {
-                                val done = (p * toImport.size).roundToInt().coerceIn(1, toImport.size)
-                                busyProgress = p
-                                busyMessage = "正在导入自由拼图墙 ($done/${toImport.size})..."
-                            }
+                            val done = (p * toImport.size).roundToInt().coerceIn(1, toImport.size)
+                            updateBusyProgressThrottled(
+                                progress = p,
+                                message = "正在导入自由拼图墙 ($done/${toImport.size})...",
+                            )
                         },
                     )
                 }
@@ -965,8 +1178,10 @@ class EditorViewModel(
 
     fun commitLightingChanges() {
         if (doc != undoStack.current) {
+            hasUserMutated = true
             undoStack.push(doc)
             canUndo = undoStack.canUndo
+            scheduleDraftSave()
         }
     }
 
@@ -1000,13 +1215,14 @@ class EditorViewModel(
         val frameCount = if (allowDynamic) media.frameCount else 1
 
         scope.launch {
+            resetProgressThrottle()
             busyMessage = if (allowDynamic) "正在原位抠取动态主体..." else "正在原位抠取主体..."
             busyProgress = 0.05f
             try {
                 val canvasAspect = doc.aspect.ratioWidth / doc.aspect.ratioHeight
                 val slotPixelAspect = (targetSlot.rect.width * canvasAspect) /
                     targetSlot.rect.height.coerceAtLeast(0.01f)
-                val maxDim = if (allowDynamic) 720 else 1080
+                val maxDim = if (allowDynamic) 720 else 1440
                 val frameW: Int
                 val frameH: Int
                 if (slotPixelAspect >= 1f) {
@@ -1039,14 +1255,14 @@ class EditorViewModel(
                     }
                     if (framedList.isEmpty()) throw IllegalStateException("无法读取槽位画面")
                     mediaImportService.extractInPlaceSubjectFromFrames(framedList) { p ->
-                        scope.launch(Dispatchers.Main) {
-                            busyProgress = 0.10f + p * 0.88f
-                            busyMessage = if (allowDynamic) {
+                        updateBusyProgressThrottled(
+                            progress = 0.10f + p * 0.88f,
+                            message = if (allowDynamic) {
                                 "正在原位抠取动态主体 ${(p * 100f).roundToInt()}%"
                             } else {
                                 "正在原位抠取主体 ${(p * 100f).roundToInt()}%"
-                            }
-                        }
+                            },
+                        )
                     }
                 }
 
@@ -1121,8 +1337,10 @@ class EditorViewModel(
         isExternalShare: Boolean = false,
     ) {
         if (uris.isEmpty() || busyMessage != null) return
+        hasUserMutated = true
         showAddLayerMenu = false
         scope.launch {
+            resetProgressThrottle()
             val baseDoc = doc
             val plan = BatchSlotPlanner.planSlotFill(
                 doc = baseDoc,
@@ -1194,9 +1412,7 @@ class EditorViewModel(
                                 preferDynamic = asDynamic,
                                 allowDynamic = asDynamic,
                                 onProgress = { p ->
-                                    scope.launch(Dispatchers.Main) {
-                                        busyProgress = (i + p) / total.toFloat()
-                                    }
+                                    updateBusyProgressThrottled((i + p) / total.toFloat())
                                 },
                             )
                         }
@@ -1222,6 +1438,7 @@ class EditorViewModel(
                     assetVersion += 1
                     updatedDoc = updatedDoc.copy(slotMedia = nextSlotMedia)
                     commitDoc(updatedDoc)
+                    scheduleOrphanAssetPrune()
                     selectedSlotId = plan.targetSlotIds.firstOrNull()
                     selectedLayerId = null
                     if (importedDynamicCount > 0) {
@@ -1319,6 +1536,7 @@ class EditorViewModel(
         allowDynamic: Boolean,
     ) {
         scope.launch {
+            resetProgressThrottle()
             val baseLabel = when (target) {
                 PendingImportTarget.CUTOUT_STICKER -> if (preferDynamic) "正在离线抠图动态序列" else "正在离线抠图"
                 else -> if (preferDynamic) "正在提取实况帧" else "正在导入照片"
@@ -1333,10 +1551,10 @@ class EditorViewModel(
                             preferDynamic = preferDynamic,
                             allowDynamic = allowDynamic,
                             onProgress = { p ->
-                                scope.launch(Dispatchers.Main) {
-                                    busyProgress = p
-                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
-                                }
+                                updateBusyProgressThrottled(
+                                    progress = p,
+                                    message = "$baseLabel ${(p * 100f).roundToInt()}%",
+                                )
                             },
                         )
                         PendingImportTarget.CUTOUT_STICKER -> mediaImportService.importCutoutSticker(
@@ -1344,10 +1562,10 @@ class EditorViewModel(
                             preferDynamic = preferDynamic,
                             allowDynamic = allowDynamic,
                             onProgress = { p ->
-                                scope.launch(Dispatchers.Main) {
-                                    busyProgress = p
-                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
-                                }
+                                updateBusyProgressThrottled(
+                                    progress = p,
+                                    message = "$baseLabel ${(p * 100f).roundToInt()}%",
+                                )
                             },
                         )
                         PendingImportTarget.PHOTO_CARD_RAW,
@@ -1358,10 +1576,10 @@ class EditorViewModel(
                             preferDynamic = preferDynamic,
                             allowDynamic = allowDynamic,
                             onProgress = { p ->
-                                scope.launch(Dispatchers.Main) {
-                                    busyProgress = p
-                                    busyMessage = "$baseLabel ${(p * 100f).roundToInt()}%"
-                                }
+                                updateBusyProgressThrottled(
+                                    progress = p,
+                                    message = "$baseLabel ${(p * 100f).roundToInt()}%",
+                                )
                             },
                         )
                     }
@@ -1506,6 +1724,7 @@ class EditorViewModel(
         isPlayingAnimation = false
         exportState = ExportUiState.Exporting(format = format, progress = 0.02f)
         exportJob = scope.launch {
+            resetProgressThrottle()
             try {
                 val result = withContext(Dispatchers.IO) {
                     exporter.export(
@@ -1513,9 +1732,7 @@ class EditorViewModel(
                         assetStore = assetStore,
                         format = format,
                         onProgress = { progress ->
-                            scope.launch(Dispatchers.Main) {
-                                exportState = ExportUiState.Exporting(format = format, progress = progress)
-                            }
+                            updateExportProgressThrottled(format = format, progress = progress)
                         },
                     )
                 }

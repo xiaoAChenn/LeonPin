@@ -1,6 +1,7 @@
 package com.leonpin.app.render
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,9 +21,11 @@ import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.AssetStoreMath
 import com.leonpin.core.layout.DividerHandle
 import com.leonpin.core.layout.SplitTreeLayout
+import com.leonpin.core.layout.WallCellRect
 import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.BackgroundPhotoFilter
+import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
 import com.leonpin.core.model.ExifWatermarkConfig
@@ -33,6 +36,7 @@ import com.leonpin.core.model.PhotoFillLayout
 import com.leonpin.core.model.SeamStyle
 import com.leonpin.core.model.SlotMedia
 import com.leonpin.core.model.SplitAxis
+import com.leonpin.core.model.SplitNode
 import com.leonpin.core.model.StickerBorderStyle
 import com.leonpin.core.model.StickerEffectType
 import com.leonpin.core.model.TextAlignMode
@@ -41,9 +45,14 @@ import com.leonpin.core.model.TextFontStyle
 import com.leonpin.core.model.TextLayer
 import com.leonpin.core.model.TextPathMode
 import com.leonpin.core.model.TextVisualStyle
+import com.leonpin.core.model.WallItem
+import com.leonpin.core.model.WallLayoutType
+import com.leonpin.core.model.WallModeConfig
 import com.leonpin.core.model.WallSeamStyle
+import com.leonpin.core.model.WallSortMode
 import com.leonpin.core.model.WatermarkStyle
 import com.leonpin.core.text.TextAnimationEvaluator
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -58,12 +67,80 @@ class CanvasCompositor {
         val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        val dotPaperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    }
+
+    private data class StaticBackdropKey(
+        val cacheGen: Long,
+        val width: Int,
+        val height: Int,
+        val isExport: Boolean,
+        val aspect: CanvasAspect,
+        val background: PaperBackground,
+        val seam: SeamStyle,
+        val splitRoot: SplitNode?,
+        val staticSlotMedia: Map<String, SlotMedia>?,
+        val hasDynamicSlots: Boolean,
+        val wallEnabled: Boolean,
+        val wallLayout: WallLayoutType?,
+        val wallSeam: WallSeamStyle?,
+        val wallSort: WallSortMode?,
+        val wallDensityDelta: Int,
+        val wallRandomSeed: Int,
+        val wallItems: List<WallItem>?,
+        val filter: BackgroundPhotoFilter,
+        val filterIntensityBucket: Int,
+        val vignetteBucket: Int,
+        val staticOnlyForDynamicFilter: Boolean,
+    )
+
+    private class BackdropSlot {
+        var key: StaticBackdropKey? = null
+        var bitmap: Bitmap? = null
+    }
+
+    private data class WallLayoutKey(
+        val items: List<WallItem>,
+        val sort: WallSortMode,
+        val randomSeed: Int,
+        val layout: WallLayoutType,
+        val aspect: CanvasAspect,
+        val densityDelta: Int,
+    )
+
+    private data class ResolvedWallLayout(
+        val key: WallLayoutKey,
+        val itemCount: Int,
+        val staticCells: List<Pair<WallCellRect, WallItem>>,
+        val dynamicCells: List<Pair<WallCellRect, WallItem>>,
+    )
+
+    private data class WallMetrics(
+        val gridBounds: RectF,
+        val halfGap: Float,
+        val radiusF: Float,
+        val matteInt: Int?,
+    )
+
+    private enum class SlotRenderMode {
+        ALL,
+        STATIC_ONLY,
+        DYNAMIC_ONLY,
     }
 
     private val effectBitmapCache = object : LruCache<String, Bitmap>(16 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
+
+    private val previewBackdropSlot = BackdropSlot()
+    private val exportBackdropSlot = BackdropSlot()
+    private val backdropCacheGen = AtomicLong(0L)
+
+    private val wallLayoutLock = Any()
+    private var cachedWallLayout: ResolvedWallLayout? = null
+
+    private val dotPaperShaderCache = LruCache<Long, BitmapShader>(2)
 
     private val scratchLocal = ThreadLocal.withInitial { RenderScratch() }
 
@@ -74,7 +151,16 @@ class CanvasCompositor {
     private val strokePaint: Paint get() = scratchForCurrentThread().strokePaint
 
     fun invalidateAssetCache() {
+        backdropCacheGen.incrementAndGet()
         effectBitmapCache.evictAll()
+        synchronized(previewBackdropSlot) {
+            previewBackdropSlot.key = null
+            previewBackdropSlot.bitmap = null
+        }
+        synchronized(exportBackdropSlot) {
+            exportBackdropSlot.key = null
+            exportBackdropSlot.bitmap = null
+        }
     }
 
     fun renderFrame(
@@ -86,6 +172,35 @@ class CanvasCompositor {
         frameIndex: Int,
         totalFrames: Int,
         isExport: Boolean = false,
+    ) {
+        val allowBackdropCache = if (isExport) {
+            totalFrames > 1
+        } else {
+            max(width, height) > 320
+        }
+        renderFrameInternal(
+            canvas = canvas,
+            width = width,
+            height = height,
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = frameIndex,
+            totalFrames = totalFrames,
+            isExport = isExport,
+            allowBackdropCache = allowBackdropCache,
+        )
+    }
+
+    private fun renderFrameInternal(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        totalFrames: Int,
+        isExport: Boolean,
+        allowBackdropCache: Boolean,
     ) {
         if (width <= 0 || height <= 0) return
         val wf = width.toFloat()
@@ -99,21 +214,182 @@ class CanvasCompositor {
             wrapped.toFloat() / totalFrames.toFloat()
         }
 
-        // 1~3. Paper background + Grid slots + Seams (optionally filtered behind foreground layers)
+        // 1~3b. Paper background + Grid/Wall + Seams + optional Background Filter + Vignette
         val activeFilter = doc.effectiveBackgroundFilter()
         val filterAmount = doc.effectiveBackgroundFilterIntensity()
-        if (activeFilter != BackgroundPhotoFilter.NONE && filterAmount > 0.01f) {
-            val filteredBg = getOrRenderFilteredBackground(
-                width = width,
-                height = height,
-                doc = doc,
-                assetStore = assetStore,
-                frameIndex = frameIndex,
-                isExport = isExport,
-                filter = activeFilter,
-                intensity = filterAmount,
-            )
-            canvas.drawBitmap(filteredBg, null, RectF(0f, 0f, wf, hf), bitmapPaint)
+        val hasFilter = activeFilter != BackgroundPhotoFilter.NONE && filterAmount > 0.01f
+        val vignetteAmount = doc.vignetteIntensity.coerceIn(0f, 1f)
+        val hasVignette = vignetteAmount > 0.01f
+
+        val resolvedWall = if (doc.wallMode.enabled) resolveWallLayoutCached(doc) else null
+        val hasDynamicBg = if (doc.wallMode.enabled) {
+            resolvedWall != null && resolvedWall.dynamicCells.isNotEmpty()
+        } else {
+            doc.slotMedia.values.any { it.isDynamic }
+        }
+
+        var vignetteBaked = false
+        if (hasFilter) {
+            if (!hasDynamicBg && allowBackdropCache) {
+                val (smallW, smallH) = computeFilteredBgDimensions(width, height, activeFilter, isExport)
+                val key = buildStaticBackdropKey(
+                    width = smallW,
+                    height = smallH,
+                    doc = doc,
+                    isExport = isExport,
+                    hasDynamicSlots = false,
+                    filter = activeFilter,
+                    filterAmount = filterAmount,
+                    vignetteAmount = vignetteAmount,
+                    bakeVignette = hasVignette,
+                    staticOnlyForDynamicFilter = false,
+                )
+                drawOrBakeStaticBackdrop(
+                    targetCanvas = canvas,
+                    destRect = RectF(0f, 0f, wf, hf),
+                    bakeWidth = smallW,
+                    bakeHeight = smallH,
+                    key = key,
+                    isExport = isExport,
+                ) { bmp, bakeCanvas ->
+                    renderBackgroundAndGrid(
+                        canvas = bakeCanvas,
+                        wf = smallW.toFloat(),
+                        hf = smallH.toFloat(),
+                        minDim = min(smallW, smallH).toFloat(),
+                        doc = doc,
+                        assetStore = assetStore,
+                        frameIndex = 0,
+                        isExport = isExport,
+                    )
+                    applyBackgroundFilterInPlace(bmp, activeFilter, filterAmount)
+                    if (hasVignette) {
+                        drawVignetteOverlay(bakeCanvas, smallW.toFloat(), smallH.toFloat(), vignetteAmount)
+                    }
+                }
+                vignetteBaked = true
+            } else {
+                val filteredBg = getOrRenderFilteredBackground(
+                    width = width,
+                    height = height,
+                    doc = doc,
+                    assetStore = assetStore,
+                    frameIndex = frameIndex,
+                    isExport = isExport,
+                    filter = activeFilter,
+                    intensity = filterAmount,
+                    allowStaticWallCache = allowBackdropCache && doc.wallMode.enabled,
+                )
+                canvas.drawBitmap(filteredBg, null, RectF(0f, 0f, wf, hf), bitmapPaint)
+            }
+        } else if (allowBackdropCache) {
+            if (doc.wallMode.enabled) {
+                val wall = doc.wallMode
+                val key = buildStaticBackdropKey(
+                    width = width,
+                    height = height,
+                    doc = doc,
+                    isExport = isExport,
+                    hasDynamicSlots = hasDynamicBg,
+                    filter = BackgroundPhotoFilter.NONE,
+                    filterAmount = 0f,
+                    vignetteAmount = vignetteAmount,
+                    bakeVignette = !hasDynamicBg && hasVignette,
+                    staticOnlyForDynamicFilter = false,
+                )
+                drawOrBakeStaticBackdrop(
+                    targetCanvas = canvas,
+                    destRect = RectF(0f, 0f, wf, hf),
+                    bakeWidth = width,
+                    bakeHeight = height,
+                    key = key,
+                    isExport = isExport,
+                ) { _, bakeCanvas ->
+                    drawPaperBackground(bakeCanvas, wf, hf, minDim, doc.background)
+                    if (wall.items.isNotEmpty() && resolvedWall != null) {
+                        val metrics = computeWallMetrics(wall, resolvedWall.itemCount, wf, hf, minDim)
+                        if (metrics.matteInt != null) {
+                            solidPaint.color = metrics.matteInt
+                            bakeCanvas.drawRect(0f, 0f, wf, hf, solidPaint)
+                        }
+                        drawWallCells(
+                            canvas = bakeCanvas,
+                            cells = resolvedWall.staticCells,
+                            metrics = metrics,
+                            assetStore = assetStore,
+                            frameIndex = 0,
+                            isExport = isExport,
+                        )
+                    }
+                    if (!hasDynamicBg && hasVignette) {
+                        drawVignetteOverlay(bakeCanvas, wf, hf, vignetteAmount)
+                    }
+                }
+                if (hasDynamicBg && resolvedWall != null) {
+                    val metrics = computeWallMetrics(wall, resolvedWall.itemCount, wf, hf, minDim)
+                    drawWallCells(
+                        canvas = canvas,
+                        cells = resolvedWall.dynamicCells,
+                        metrics = metrics,
+                        assetStore = assetStore,
+                        frameIndex = frameIndex,
+                        isExport = isExport,
+                    )
+                } else {
+                    vignetteBaked = true
+                }
+            } else {
+                val key = buildStaticBackdropKey(
+                    width = width,
+                    height = height,
+                    doc = doc,
+                    isExport = isExport,
+                    hasDynamicSlots = hasDynamicBg,
+                    filter = BackgroundPhotoFilter.NONE,
+                    filterAmount = 0f,
+                    vignetteAmount = vignetteAmount,
+                    bakeVignette = !hasDynamicBg && hasVignette,
+                    staticOnlyForDynamicFilter = false,
+                )
+                drawOrBakeStaticBackdrop(
+                    targetCanvas = canvas,
+                    destRect = RectF(0f, 0f, wf, hf),
+                    bakeWidth = width,
+                    bakeHeight = height,
+                    key = key,
+                    isExport = isExport,
+                ) { _, bakeCanvas ->
+                    renderNormalGrid(
+                        canvas = bakeCanvas,
+                        wf = wf,
+                        hf = hf,
+                        minDim = minDim,
+                        doc = doc,
+                        assetStore = assetStore,
+                        frameIndex = 0,
+                        isExport = isExport,
+                        mode = if (hasDynamicBg) SlotRenderMode.STATIC_ONLY else SlotRenderMode.ALL,
+                    )
+                    if (!hasDynamicBg && hasVignette) {
+                        drawVignetteOverlay(bakeCanvas, wf, hf, vignetteAmount)
+                    }
+                }
+                if (hasDynamicBg) {
+                    renderNormalGrid(
+                        canvas = canvas,
+                        wf = wf,
+                        hf = hf,
+                        minDim = minDim,
+                        doc = doc,
+                        assetStore = assetStore,
+                        frameIndex = frameIndex,
+                        isExport = isExport,
+                        mode = SlotRenderMode.DYNAMIC_ONLY,
+                    )
+                } else {
+                    vignetteBaked = true
+                }
+            }
         } else {
             renderBackgroundAndGrid(
                 canvas = canvas,
@@ -127,9 +403,8 @@ class CanvasCompositor {
             )
         }
 
-        // 3b. Global vignette overlay (subtle filmic edge darkening behind foreground stickers/text)
-        val vignetteAmount = doc.vignetteIntensity.coerceIn(0f, 1f)
-        if (vignetteAmount > 0.01f) {
+        // 3b. Global vignette overlay (when not already baked into static backdrop)
+        if (hasVignette && !vignetteBaked) {
             drawVignetteOverlay(canvas, wf, hf, vignetteAmount)
         }
 
@@ -145,6 +420,7 @@ class CanvasCompositor {
                     assetStore = assetStore,
                     frameIndex = frameIndex,
                     progress = progress,
+                    isExport = isExport,
                 )
                 is PhotoCardLayer -> drawPhotoCardLayer(
                     canvas = canvas,
@@ -154,6 +430,7 @@ class CanvasCompositor {
                     layer = layer,
                     assetStore = assetStore,
                     frameIndex = frameIndex,
+                    isExport = isExport,
                 )
                 is TextLayer -> drawTextLayer(
                     canvas = canvas,
@@ -174,6 +451,98 @@ class CanvasCompositor {
         }
     }
 
+    private fun buildStaticBackdropKey(
+        width: Int,
+        height: Int,
+        doc: CanvasDocument,
+        isExport: Boolean,
+        hasDynamicSlots: Boolean,
+        filter: BackgroundPhotoFilter,
+        filterAmount: Float,
+        vignetteAmount: Float,
+        bakeVignette: Boolean,
+        staticOnlyForDynamicFilter: Boolean,
+    ): StaticBackdropKey {
+        val wall = doc.wallMode
+        val filterBucket = if (filter != BackgroundPhotoFilter.NONE) {
+            (filterAmount * 20f).roundToInt().coerceIn(1, 20)
+        } else {
+            0
+        }
+        val vignetteBucket = if (bakeVignette) {
+            (vignetteAmount * 100f).roundToInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+        return StaticBackdropKey(
+            cacheGen = backdropCacheGen.get(),
+            width = width,
+            height = height,
+            isExport = isExport,
+            aspect = doc.aspect,
+            background = doc.background,
+            seam = doc.seam,
+            splitRoot = if (wall.enabled) null else doc.splitRoot,
+            staticSlotMedia = if (wall.enabled) {
+                null
+            } else if (hasDynamicSlots) {
+                doc.slotMedia.filterValues { !it.isDynamic }
+            } else {
+                doc.slotMedia
+            },
+            hasDynamicSlots = hasDynamicSlots,
+            wallEnabled = wall.enabled,
+            wallLayout = if (wall.enabled) wall.layout else null,
+            wallSeam = if (wall.enabled) wall.seam else null,
+            wallSort = if (wall.enabled) wall.sort else null,
+            wallDensityDelta = if (wall.enabled) wall.densityDelta else 0,
+            wallRandomSeed = if (wall.enabled) wall.randomSeed else 0,
+            wallItems = if (wall.enabled) wall.items else null,
+            filter = filter,
+            filterIntensityBucket = filterBucket,
+            vignetteBucket = vignetteBucket,
+            staticOnlyForDynamicFilter = staticOnlyForDynamicFilter,
+        )
+    }
+
+    private inline fun drawOrBakeStaticBackdrop(
+        targetCanvas: Canvas,
+        destRect: RectF,
+        bakeWidth: Int,
+        bakeHeight: Int,
+        key: StaticBackdropKey,
+        isExport: Boolean,
+        crossinline bake: (Bitmap, Canvas) -> Unit,
+    ) {
+        val slot = if (isExport) exportBackdropSlot else previewBackdropSlot
+        synchronized(slot) {
+            val existing = slot.bitmap
+            if (slot.key == key && existing != null && !existing.isRecycled) {
+                targetCanvas.drawBitmap(existing, null, destRect, bitmapPaint)
+                return
+            }
+            val safeW = bakeWidth.coerceAtLeast(1)
+            val safeH = bakeHeight.coerceAtLeast(1)
+            val bmp = if (
+                existing != null &&
+                !existing.isRecycled &&
+                existing.isMutable &&
+                existing.width == safeW &&
+                existing.height == safeH
+            ) {
+                existing.eraseColor(Color.TRANSPARENT)
+                existing
+            } else {
+                Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+            }
+            val bakeCanvas = Canvas(bmp)
+            bake(bmp, bakeCanvas)
+            slot.key = key
+            slot.bitmap = bmp
+            targetCanvas.drawBitmap(bmp, null, destRect, bitmapPaint)
+        }
+    }
+
     fun renderToBitmap(
         width: Int,
         height: Int,
@@ -185,7 +554,17 @@ class CanvasCompositor {
     ): Bitmap {
         val out = Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        renderFrame(canvas, width, height, doc, assetStore, frameIndex, totalFrames, isExport)
+        renderFrameInternal(
+            canvas = canvas,
+            width = width,
+            height = height,
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = frameIndex,
+            totalFrames = totalFrames,
+            isExport = isExport,
+            allowBackdropCache = isExport && totalFrames > 1,
+        )
         return out
     }
 
@@ -204,9 +583,19 @@ class CanvasCompositor {
         val snap = effectBitmapCache.get(key)?.takeIf { !it.isRecycled } ?: run {
             // Render background + slots + non-text layers so eyedropper samples actual scene colors
             val bgOnlyDoc = doc.copy(layers = doc.layers.filterNot { it is TextLayer })
-            renderToBitmap(sw, sh, bgOnlyDoc, assetStore, frameIndex, totalFrames, isExport = false).also {
-                effectBitmapCache.put(key, it)
-            }
+            val out = Bitmap.createBitmap(sw.coerceAtLeast(1), sh.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            renderFrameInternal(
+                canvas = Canvas(out),
+                width = sw,
+                height = sh,
+                doc = bgOnlyDoc,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                totalFrames = totalFrames,
+                isExport = false,
+                allowBackdropCache = false,
+            )
+            out.also { effectBitmapCache.put(key, it) }
         }
         val px = (nx.coerceIn(0f, 1f) * (snap.width - 1)).roundToInt().coerceIn(0, snap.width - 1)
         val py = (ny.coerceIn(0f, 1f) * (snap.height - 1)).roundToInt().coerceIn(0, snap.height - 1)
@@ -223,11 +612,37 @@ class CanvasCompositor {
         frameIndex: Int,
         isExport: Boolean,
     ) {
-        drawPaperBackground(canvas, wf, hf, minDim, doc.background)
-
         if (doc.wallMode.enabled) {
+            drawPaperBackground(canvas, wf, hf, minDim, doc.background)
             renderFreeformWall(canvas, wf, hf, minDim, doc, assetStore, frameIndex, isExport)
             return
+        }
+        renderNormalGrid(
+            canvas = canvas,
+            wf = wf,
+            hf = hf,
+            minDim = minDim,
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = frameIndex,
+            isExport = isExport,
+            mode = SlotRenderMode.ALL,
+        )
+    }
+
+    private fun renderNormalGrid(
+        canvas: Canvas,
+        wf: Float,
+        hf: Float,
+        minDim: Float,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isExport: Boolean,
+        mode: SlotRenderMode,
+    ) {
+        if (mode != SlotRenderMode.DYNAMIC_ONLY) {
+            drawPaperBackground(canvas, wf, hf, minDim, doc.background)
         }
 
         val resolved = SplitTreeLayout.resolve(doc.splitRoot)
@@ -239,7 +654,7 @@ class CanvasCompositor {
             hf - seamMetrics.outerMargin,
         )
 
-        if (seamMetrics.fillMatteColor != null) {
+        if (mode != SlotRenderMode.DYNAMIC_ONLY && seamMetrics.fillMatteColor != null) {
             solidPaint.color = seamMetrics.fillMatteColor
             canvas.drawRoundRect(gridBounds, seamMetrics.cornerRadius * 1.2f, seamMetrics.cornerRadius * 1.2f, solidPaint)
         }
@@ -257,6 +672,14 @@ class CanvasCompositor {
         }
 
         for (slot in resolved.slots) {
+            val media = doc.slotMedia[slot.slotId]
+            val isDynamicSlot = media?.isDynamic == true
+            when (mode) {
+                SlotRenderMode.STATIC_ONLY -> if (isDynamicSlot) continue
+                SlotRenderMode.DYNAMIC_ONLY -> if (!isDynamicSlot) continue
+                SlotRenderMode.ALL -> Unit
+            }
+
             val nr = slot.rect
             val halfGap = seamMetrics.gap * 0.5f
             val leftInset = if (nr.left > 0.001f) halfGap else 0f
@@ -272,8 +695,13 @@ class CanvasCompositor {
             )
             if (slotRect.width() <= 1f || slotRect.height() <= 1f) continue
 
-            val media = doc.slotMedia[slot.slotId]
-            val bitmap = media?.let { assetStore.getFrameBitmap(it.assetId, frameIndex) }
+            val bitmap = media?.let {
+                assetStore.getFrameBitmap(
+                    assetId = it.assetId,
+                    frameIndex = if (it.isDynamic) frameIndex else 0,
+                    allowDiskRead = isExport || !it.isDynamic,
+                )
+            }
 
             if (doc.seam == SeamStyle.TORN_PAPER) {
                 val tearPath = buildTornPaperPath(
@@ -301,21 +729,17 @@ class CanvasCompositor {
             }
         }
 
-        if (doc.seam == SeamStyle.BINDER_RINGS && resolved.dividers.isNotEmpty()) {
+        if (mode != SlotRenderMode.STATIC_ONLY && doc.seam == SeamStyle.BINDER_RINGS && resolved.dividers.isNotEmpty()) {
             drawBinderRings(canvas, innerBounds, resolved.dividers, minDim)
         }
     }
 
-    private fun getOrRenderFilteredBackground(
+    private fun computeFilteredBgDimensions(
         width: Int,
         height: Int,
-        doc: CanvasDocument,
-        assetStore: AssetStore,
-        frameIndex: Int,
-        isExport: Boolean,
         filter: BackgroundPhotoFilter,
-        intensity: Float,
-    ): Bitmap {
+        isExport: Boolean,
+    ): Pair<Int, Int> {
         val highDetail = filter == BackgroundPhotoFilter.FLUTED_GLASS ||
             filter == BackgroundPhotoFilter.BRUTAL_BW ||
             filter == BackgroundPhotoFilter.BRUTAL_PURPLE
@@ -324,34 +748,14 @@ class CanvasCompositor {
         val scale = if (highDetail) (if (isExport) 0.55f else 0.72f) else (if (isExport) 0.25f else 0.28f)
         val smallW = (width * scale).roundToInt().coerceIn(48, maxW)
         val smallH = (height * scale).roundToInt().coerceIn(48, maxH)
-        val intensityBucket = (intensity * 20f).roundToInt().coerceIn(1, 20)
+        return smallW to smallH
+    }
 
-        val bgSig = 31 * (31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
-            doc.slotMedia.hashCode()) + doc.wallMode.hashCode()
-        val hasDynamicSlot = if (doc.wallMode.enabled) {
-            doc.wallMode.items.any { it.isDynamic }
-        } else {
-            doc.slotMedia.values.any { it.isDynamic }
-        }
-        val frameKey = if (hasDynamicSlot) frameIndex else 0
-        val cacheKey = "fltbg_${filter.ordinal}_${smallW}x${smallH}_${bgSig}_${frameKey}_${intensityBucket}_${isExport}"
-
-        effectBitmapCache.get(cacheKey)?.let { cached ->
-            if (!cached.isRecycled) return cached
-        }
-
-        val buf = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888)
-        val c = Canvas(buf)
-        renderBackgroundAndGrid(
-            canvas = c,
-            wf = smallW.toFloat(),
-            hf = smallH.toFloat(),
-            minDim = min(smallW, smallH).toFloat(),
-            doc = doc,
-            assetStore = assetStore,
-            frameIndex = frameIndex,
-            isExport = isExport,
-        )
+    private fun applyBackgroundFilterInPlace(
+        buf: Bitmap,
+        filter: BackgroundPhotoFilter,
+        intensity: Float,
+    ) {
         when (filter) {
             BackgroundPhotoFilter.BLUR -> {
                 val blurRadius = (intensity * 14f).roundToInt().coerceIn(1, 14)
@@ -373,6 +777,106 @@ class CanvasCompositor {
             }
             BackgroundPhotoFilter.NONE -> Unit
         }
+    }
+
+    private fun getOrRenderFilteredBackground(
+        width: Int,
+        height: Int,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isExport: Boolean,
+        filter: BackgroundPhotoFilter,
+        intensity: Float,
+        allowStaticWallCache: Boolean = false,
+    ): Bitmap {
+        val (smallW, smallH) = computeFilteredBgDimensions(width, height, filter, isExport)
+        val intensityBucket = (intensity * 20f).roundToInt().coerceIn(1, 20)
+
+        val bgSig = 31 * (31 * (31 * (31 * doc.splitRoot.hashCode() + doc.seam.ordinal) + doc.background.ordinal) +
+            doc.slotMedia.hashCode()) + doc.wallMode.hashCode()
+        val hasDynamicSlot = if (doc.wallMode.enabled) {
+            doc.wallMode.items.any { it.isDynamic }
+        } else {
+            doc.slotMedia.values.any { it.isDynamic }
+        }
+        val frameKey = if (hasDynamicSlot) frameIndex else 0
+        val cacheKey = "fltbg_${filter.ordinal}_${smallW}x${smallH}_${bgSig}_${frameKey}_${intensityBucket}_${isExport}"
+
+        effectBitmapCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+
+        val buf = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(buf)
+        val smallWf = smallW.toFloat()
+        val smallHf = smallH.toFloat()
+        val smallMin = min(smallWf, smallHf)
+
+        if (allowStaticWallCache && doc.wallMode.enabled) {
+            val resolvedWall = resolveWallLayoutCached(doc)
+            val wall = doc.wallMode
+            val staticKey = buildStaticBackdropKey(
+                width = smallW,
+                height = smallH,
+                doc = doc,
+                isExport = isExport,
+                hasDynamicSlots = resolvedWall.dynamicCells.isNotEmpty(),
+                filter = BackgroundPhotoFilter.NONE,
+                filterAmount = 0f,
+                vignetteAmount = 0f,
+                bakeVignette = false,
+                staticOnlyForDynamicFilter = true,
+            )
+            drawOrBakeStaticBackdrop(
+                targetCanvas = c,
+                destRect = RectF(0f, 0f, smallWf, smallHf),
+                bakeWidth = smallW,
+                bakeHeight = smallH,
+                key = staticKey,
+                isExport = isExport,
+            ) { _, bakeCanvas ->
+                drawPaperBackground(bakeCanvas, smallWf, smallHf, smallMin, doc.background)
+                if (wall.items.isNotEmpty()) {
+                    val metrics = computeWallMetrics(wall, resolvedWall.itemCount, smallWf, smallHf, smallMin)
+                    if (metrics.matteInt != null) {
+                        solidPaint.color = metrics.matteInt
+                        bakeCanvas.drawRect(0f, 0f, smallWf, smallHf, solidPaint)
+                    }
+                    drawWallCells(
+                        canvas = bakeCanvas,
+                        cells = resolvedWall.staticCells,
+                        metrics = metrics,
+                        assetStore = assetStore,
+                        frameIndex = 0,
+                        isExport = isExport,
+                    )
+                }
+            }
+            if (resolvedWall.dynamicCells.isNotEmpty()) {
+                val metrics = computeWallMetrics(wall, resolvedWall.itemCount, smallWf, smallHf, smallMin)
+                drawWallCells(
+                    canvas = c,
+                    cells = resolvedWall.dynamicCells,
+                    metrics = metrics,
+                    assetStore = assetStore,
+                    frameIndex = frameIndex,
+                    isExport = isExport,
+                )
+            }
+        } else {
+            renderBackgroundAndGrid(
+                canvas = c,
+                wf = smallWf,
+                hf = smallHf,
+                minDim = smallMin,
+                doc = doc,
+                assetStore = assetStore,
+                frameIndex = frameIndex,
+                isExport = isExport,
+            )
+        }
+        applyBackgroundFilterInPlace(buf, filter, intensity)
         effectBitmapCache.put(cacheKey, buf)
         return buf
     }
@@ -469,7 +973,12 @@ class CanvasCompositor {
         bitmap.setPixels(px, 0, w, 0, 0, w, h)
     }
 
-    private fun fastBoxBlurInPlace(bitmap: Bitmap, radius: Int, passes: Int) {
+    private fun fastBoxBlurInPlace(
+        bitmap: Bitmap,
+        radius: Int,
+        passes: Int,
+        blurAlpha: Boolean = false,
+    ) {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 3 || h < 3 || radius <= 0) return
@@ -478,46 +987,120 @@ class CanvasCompositor {
         bitmap.getPixels(src, 0, w, 0, 0, w, h)
         val div = radius * 2 + 1
 
-        repeat(passes) {
-            // Horizontal pass
-            for (y in 0 until h) {
-                val row = y * w
-                var rSum = 0
-                var gSum = 0
-                var bSum = 0
-                for (dx in -radius..radius) {
-                    val p = src[row + dx.coerceIn(0, w - 1)]
-                    rSum += (p ushr 16) and 0xFF
-                    gSum += (p ushr 8) and 0xFF
-                    bSum += p and 0xFF
+        if (!blurAlpha) {
+            repeat(passes) {
+                // Horizontal pass
+                for (y in 0 until h) {
+                    val row = y * w
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (dx in -radius..radius) {
+                        val p = src[row + dx.coerceIn(0, w - 1)]
+                        rSum += (p ushr 16) and 0xFF
+                        gSum += (p ushr 8) and 0xFF
+                        bSum += p and 0xFF
+                    }
+                    for (x in 0 until w) {
+                        tmp[row + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                        val outP = src[row + (x - radius).coerceIn(0, w - 1)]
+                        val inP = src[row + (x + radius + 1).coerceIn(0, w - 1)]
+                        rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
+                        gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
+                        bSum += (inP and 0xFF) - (outP and 0xFF)
+                    }
                 }
+                // Vertical pass
                 for (x in 0 until w) {
-                    tmp[row + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                    val outP = src[row + (x - radius).coerceIn(0, w - 1)]
-                    val inP = src[row + (x + radius + 1).coerceIn(0, w - 1)]
-                    rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
-                    gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
-                    bSum += (inP and 0xFF) - (outP and 0xFF)
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (dy in -radius..radius) {
+                        val p = tmp[dy.coerceIn(0, h - 1) * w + x]
+                        rSum += (p ushr 16) and 0xFF
+                        gSum += (p ushr 8) and 0xFF
+                        bSum += p and 0xFF
+                    }
+                    for (y in 0 until h) {
+                        src[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+                        val outP = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                        val inP = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                        rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
+                        gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
+                        bSum += (inP and 0xFF) - (outP and 0xFF)
+                    }
                 }
             }
-            // Vertical pass
-            for (x in 0 until w) {
-                var rSum = 0
-                var gSum = 0
-                var bSum = 0
-                for (dy in -radius..radius) {
-                    val p = tmp[dy.coerceIn(0, h - 1) * w + x]
-                    rSum += (p ushr 16) and 0xFF
-                    gSum += (p ushr 8) and 0xFF
-                    bSum += p and 0xFF
-                }
+        } else {
+            repeat(passes) {
+                // Horizontal pass with alpha-weighted RGB to avoid dark transparent fringes
                 for (y in 0 until h) {
-                    src[y * w + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                    val outP = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
-                    val inP = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                    rSum += ((inP ushr 16) and 0xFF) - ((outP ushr 16) and 0xFF)
-                    gSum += ((inP ushr 8) and 0xFF) - ((outP ushr 8) and 0xFF)
-                    bSum += (inP and 0xFF) - (outP and 0xFF)
+                    val row = y * w
+                    var aSum = 0
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (dx in -radius..radius) {
+                        val p = src[row + dx.coerceIn(0, w - 1)]
+                        val a = (p ushr 24) and 0xFF
+                        aSum += a
+                        rSum += ((p ushr 16) and 0xFF) * a
+                        gSum += ((p ushr 8) and 0xFF) * a
+                        bSum += (p and 0xFF) * a
+                    }
+                    for (x in 0 until w) {
+                        val aOut = (aSum / div).coerceIn(0, 255)
+                        tmp[row + x] = if (aSum > 0 && aOut > 0) {
+                            val rOut = (rSum / aSum).coerceIn(0, 255)
+                            val gOut = (gSum / aSum).coerceIn(0, 255)
+                            val bOut = (bSum / aSum).coerceIn(0, 255)
+                            (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+                        } else {
+                            0
+                        }
+                        val outP = src[row + (x - radius).coerceIn(0, w - 1)]
+                        val inP = src[row + (x + radius + 1).coerceIn(0, w - 1)]
+                        val outA = (outP ushr 24) and 0xFF
+                        val inA = (inP ushr 24) and 0xFF
+                        aSum += inA - outA
+                        rSum += ((inP ushr 16) and 0xFF) * inA - ((outP ushr 16) and 0xFF) * outA
+                        gSum += ((inP ushr 8) and 0xFF) * inA - ((outP ushr 8) and 0xFF) * outA
+                        bSum += (inP and 0xFF) * inA - (outP and 0xFF) * outA
+                    }
+                }
+                // Vertical pass with alpha-weighted RGB
+                for (x in 0 until w) {
+                    var aSum = 0
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    for (dy in -radius..radius) {
+                        val p = tmp[dy.coerceIn(0, h - 1) * w + x]
+                        val a = (p ushr 24) and 0xFF
+                        aSum += a
+                        rSum += ((p ushr 16) and 0xFF) * a
+                        gSum += ((p ushr 8) and 0xFF) * a
+                        bSum += (p and 0xFF) * a
+                    }
+                    for (y in 0 until h) {
+                        val aOut = (aSum / div).coerceIn(0, 255)
+                        src[y * w + x] = if (aSum > 0 && aOut > 0) {
+                            val rOut = (rSum / aSum).coerceIn(0, 255)
+                            val gOut = (gSum / aSum).coerceIn(0, 255)
+                            val bOut = (bSum / aSum).coerceIn(0, 255)
+                            (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+                        } else {
+                            0
+                        }
+                        val outP = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                        val inP = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                        val outA = (outP ushr 24) and 0xFF
+                        val inA = (inP ushr 24) and 0xFF
+                        aSum += inA - outA
+                        rSum += ((inP ushr 16) and 0xFF) * inA - ((outP ushr 16) and 0xFF) * outA
+                        gSum += ((inP ushr 8) and 0xFF) * inA - ((outP ushr 8) and 0xFF) * outA
+                        bSum += (inP and 0xFF) * inA - (outP and 0xFF) * outA
+                    }
                 }
             }
         }
@@ -550,52 +1133,117 @@ class CanvasCompositor {
         canvas.drawRect(0f, 0f, width, height, paint)
     }
 
-    private fun renderFreeformWall(
-        canvas: Canvas,
+    private fun resolveWallLayoutCached(doc: CanvasDocument): ResolvedWallLayout {
+        val wall = doc.wallMode
+        val key = WallLayoutKey(
+            items = wall.items,
+            sort = wall.sort,
+            randomSeed = wall.randomSeed,
+            layout = wall.layout,
+            aspect = doc.aspect,
+            densityDelta = wall.densityDelta,
+        )
+        synchronized(wallLayoutLock) {
+            val cached = cachedWallLayout
+            if (cached != null && cached.key == key) return cached
+        }
+        val ordered = WallLayoutEngine.sortItems(wall.items, wall.sort, wall.randomSeed)
+        val itemMap = ordered.associateBy { it.id }
+        val rects = WallLayoutEngine.resolve(ordered, wall.layout, doc.aspect, wall.densityDelta)
+        val staticCells = ArrayList<Pair<WallCellRect, WallItem>>(rects.size)
+        val dynamicCells = ArrayList<Pair<WallCellRect, WallItem>>(4)
+        for (cell in rects) {
+            val item = itemMap[cell.itemId] ?: continue
+            if (item.isDynamic) {
+                dynamicCells.add(cell to item)
+            } else {
+                staticCells.add(cell to item)
+            }
+        }
+        val resolved = ResolvedWallLayout(
+            key = key,
+            itemCount = ordered.size,
+            staticCells = staticCells,
+            dynamicCells = dynamicCells,
+        )
+        synchronized(wallLayoutLock) {
+            cachedWallLayout = resolved
+        }
+        return resolved
+    }
+
+    private fun computeWallMetrics(
+        wall: WallModeConfig,
+        itemCount: Int,
         wf: Float,
         hf: Float,
         minDim: Float,
-        doc: CanvasDocument,
+    ): WallMetrics {
+        val densityFactor = when {
+            itemCount >= 80 -> 0.45f
+            itemCount >= 36 -> 0.65f
+            else -> 1.0f
+        }
+        var gapF = 0f
+        var marginF = 0f
+        var radiusF = 0f
+        var matteInt: Int? = null
+        when (wall.seam) {
+            WallSeamStyle.NONE -> Unit
+            WallSeamStyle.THIN_WHITE -> {
+                gapF = minDim * 0.007f * densityFactor
+                marginF = minDim * 0.012f
+                radiusF = minDim * 0.004f
+                matteInt = 0xFFFDFDFB.toInt()
+            }
+            WallSeamStyle.WIDE_WHITE -> {
+                gapF = minDim * 0.018f * densityFactor
+                marginF = minDim * 0.028f
+                radiusF = minDim * 0.008f
+                matteInt = 0xFFFDFDFB.toInt()
+            }
+            WallSeamStyle.THIN_BLACK -> {
+                gapF = minDim * 0.007f * densityFactor
+                marginF = minDim * 0.012f
+                radiusF = minDim * 0.003f
+                matteInt = 0xFF171B19.toInt()
+            }
+            WallSeamStyle.WIDE_BLACK -> {
+                gapF = minDim * 0.018f * densityFactor
+                marginF = minDim * 0.028f
+                radiusF = minDim * 0.006f
+                matteInt = 0xFF171B19.toInt()
+            }
+            WallSeamStyle.ROUNDED -> {
+                gapF = minDim * 0.012f * densityFactor
+                marginF = minDim * 0.018f
+                radiusF = minDim * 0.022f * densityFactor
+            }
+        }
+        return WallMetrics(
+            gridBounds = RectF(marginF, marginF, wf - marginF, hf - marginF),
+            halfGap = gapF * 0.5f,
+            radiusF = radiusF,
+            matteInt = matteInt,
+        )
+    }
+
+    private fun drawWallCells(
+        canvas: Canvas,
+        cells: List<Pair<WallCellRect, WallItem>>,
+        metrics: WallMetrics,
         assetStore: AssetStore,
         frameIndex: Int,
         isExport: Boolean,
     ) {
-        val wall = doc.wallMode
-        if (wall.items.isEmpty()) return
-
-        val ordered = WallLayoutEngine.sortItems(wall.items, wall.sort, wall.randomSeed)
-        val itemMap = ordered.associateBy { it.id }
-        val rects = WallLayoutEngine.resolve(ordered, wall.layout, doc.aspect, wall.densityDelta)
-
-        val densityFactor = when {
-            ordered.size >= 80 -> 0.45f
-            ordered.size >= 36 -> 0.65f
-            else -> 1.0f
-        }
-        val (gap, outerMargin, cornerRadius, matteColor) = when (wall.seam) {
-            WallSeamStyle.NONE -> listOf(0f, 0f, 0f, null)
-            WallSeamStyle.THIN_WHITE -> listOf(minDim * 0.007f * densityFactor, minDim * 0.012f, minDim * 0.004f, 0xFFFDFDFB.toInt())
-            WallSeamStyle.WIDE_WHITE -> listOf(minDim * 0.018f * densityFactor, minDim * 0.028f, minDim * 0.008f, 0xFFFDFDFB.toInt())
-            WallSeamStyle.THIN_BLACK -> listOf(minDim * 0.007f * densityFactor, minDim * 0.012f, minDim * 0.003f, 0xFF171B19.toInt())
-            WallSeamStyle.WIDE_BLACK -> listOf(minDim * 0.018f * densityFactor, minDim * 0.028f, minDim * 0.006f, 0xFF171B19.toInt())
-            WallSeamStyle.ROUNDED -> listOf(minDim * 0.012f * densityFactor, minDim * 0.018f, minDim * 0.022f * densityFactor, null)
-        }
-        val gapF = gap as Float
-        val marginF = outerMargin as Float
-        val radiusF = cornerRadius as Float
-        val matteInt = matteColor as Int?
-
-        val gridBounds = RectF(marginF, marginF, wf - marginF, hf - marginF)
-        if (matteInt != null) {
-            solidPaint.color = matteInt
-            canvas.drawRect(0f, 0f, wf, hf, solidPaint)
-        }
-
-        val halfGap = gapF * 0.5f
+        if (cells.isEmpty()) return
+        val gridBounds = metrics.gridBounds
+        val halfGap = metrics.halfGap
+        val radiusF = metrics.radiusF
         val cellRect = RectF()
         val clipPath = Path()
-        for (cell in rects) {
-            val item = itemMap[cell.itemId] ?: continue
+
+        for ((cell, item) in cells) {
             val l = gridBounds.left + cell.left * gridBounds.width() + (if (cell.left > 0.001f) halfGap else 0f)
             val t = gridBounds.top + cell.top * gridBounds.height() + (if (cell.top > 0.001f) halfGap else 0f)
             val r = gridBounds.left + cell.right * gridBounds.width() - (if (cell.right < 0.999f) halfGap else 0f)
@@ -612,7 +1260,11 @@ class CanvasCompositor {
             } else {
                 null
             }
-            val bmp = streamedExportBmp ?: assetStore.getFrameBitmap(item.liveAssetId ?: item.thumbAssetId, frameIndex)
+            val bmp = streamedExportBmp ?: assetStore.getFrameBitmap(
+                assetId = if (item.isDynamic) (item.liveAssetId ?: item.thumbAssetId) else item.thumbAssetId,
+                frameIndex = if (item.isDynamic) frameIndex else 0,
+                allowDiskRead = isExport || !item.isDynamic,
+            )
             if (bmp != null) {
                 val save = canvas.save()
                 if (radiusF > 0.5f) {
@@ -629,6 +1281,48 @@ class CanvasCompositor {
                 streamedExportBmp.recycle()
             }
         }
+    }
+
+    private fun renderFreeformWall(
+        canvas: Canvas,
+        wf: Float,
+        hf: Float,
+        minDim: Float,
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        frameIndex: Int,
+        isExport: Boolean,
+    ) {
+        val wall = doc.wallMode
+        if (wall.items.isEmpty()) return
+
+        val resolved = resolveWallLayoutCached(doc)
+        val metrics = computeWallMetrics(wall, resolved.itemCount, wf, hf, minDim)
+        if (metrics.matteInt != null) {
+            solidPaint.color = metrics.matteInt
+            canvas.drawRect(0f, 0f, wf, hf, solidPaint)
+        }
+        drawWallCells(canvas, resolved.staticCells, metrics, assetStore, 0, isExport)
+        drawWallCells(canvas, resolved.dynamicCells, metrics, assetStore, frameIndex, isExport)
+    }
+
+    private fun getOrCreateDotPaperShader(minDim: Float): BitmapShader {
+        val tileSize = (minDim / 22f).coerceAtLeast(14f).roundToInt().coerceAtLeast(14)
+        val radius = (minDim * 0.0022f).coerceAtLeast(1.1f)
+        val radiusKey = (radius * 10f).roundToInt()
+        val key = (tileSize.toLong() shl 32) or (radiusKey.toLong() and 0xFFFFFFFFL)
+        dotPaperShaderCache.get(key)?.let { return it }
+
+        val tile = Bitmap.createBitmap(tileSize, tileSize, Bitmap.Config.ARGB_8888)
+        val tileCanvas = Canvas(tile)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x36556455
+        }
+        val center = tileSize * 0.5f
+        tileCanvas.drawCircle(center, center, radius, paint)
+        val shader = BitmapShader(tile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        dotPaperShaderCache.put(key, shader)
+        return shader
     }
 
     // -------------------------------------------------------------------------
@@ -674,18 +1368,9 @@ class CanvasCompositor {
             }
 
             PaperBackground.DOT_PAPER -> {
-                val spacing = (minDim / 22f).coerceAtLeast(14f)
-                val radius = (minDim * 0.0022f).coerceAtLeast(1.1f)
-                solidPaint.color = 0x36556455
-                var y = spacing * 0.5f
-                while (y < height) {
-                    var x = spacing * 0.5f
-                    while (x < width) {
-                        canvas.drawCircle(x, y, radius, solidPaint)
-                        x += spacing
-                    }
-                    y += spacing
-                }
+                val dotPaint = scratchForCurrentThread().dotPaperPaint
+                dotPaint.shader = getOrCreateDotPaperShader(minDim)
+                canvas.drawRect(0f, 0f, width, height, dotPaint)
             }
 
             PaperBackground.CREAM_PAPER, PaperBackground.SAGE_TINT -> {
@@ -1080,8 +1765,13 @@ class CanvasCompositor {
         assetStore: AssetStore,
         frameIndex: Int,
         progress: Float,
+        isExport: Boolean,
     ) {
-        val source = assetStore.getFrameBitmap(layer.assetId, frameIndex) ?: return
+        val source = assetStore.getFrameBitmap(
+            assetId = layer.assetId,
+            frameIndex = if (layer.isDynamic) frameIndex else 0,
+            allowDiskRead = isExport || !layer.isDynamic,
+        ) ?: return
         val asset = assetStore.getAsset(layer.assetId)
         val normalizedFrame = AssetStoreMath.wrapFrameIndex(frameIndex, asset?.frameCount ?: 1)
 
@@ -1105,6 +1795,8 @@ class CanvasCompositor {
             StickerEffectType.AFTERIMAGE_SOFT -> {
                 drawAfterimageEffect(
                     canvas = canvas,
+                    assetId = layer.assetId,
+                    frameIndex = normalizedFrame,
                     bitmap = source,
                     baseRect = baseRect,
                     targetLong = targetLong,
@@ -1117,6 +1809,8 @@ class CanvasCompositor {
             StickerEffectType.AFTERIMAGE_STREAK -> {
                 drawAfterimageEffect(
                     canvas = canvas,
+                    assetId = layer.assetId,
+                    frameIndex = normalizedFrame,
                     bitmap = source,
                     baseRect = baseRect,
                     targetLong = targetLong,
@@ -1212,6 +1906,8 @@ class CanvasCompositor {
 
     private fun drawAfterimageEffect(
         canvas: Canvas,
+        assetId: String,
+        frameIndex: Int,
         bitmap: Bitmap,
         baseRect: RectF,
         targetLong: Float,
@@ -1224,34 +1920,89 @@ class CanvasCompositor {
         val rad = angleDeg * (PI / 180.0)
         val dirX = cos(rad).toFloat()
         val dirY = sin(rad).toFloat()
-        val pulse = 0.88f + 0.12f * sin(progress * 2.0 * PI).toFloat()
+        val pulse = 0.90f + 0.10f * sin(progress * 2.0 * PI).toFloat()
 
-        val copies = if (isStreak) 7 else 4
-        val maxDistance = targetLong * (if (isStreak) 0.24f else 0.14f) * strength * pulse
+        val halfW = (bitmap.width / 2).coerceIn(32, 360)
+        val halfH = (bitmap.height / 2).coerceIn(32, 360)
+        val blurRadius = if (isStreak) 7 else 5
+        val pad = blurRadius + 3
+        val glowBitmap = getOrCreateAfterimageGlowBitmap(
+            assetId = assetId,
+            frameIndex = frameIndex,
+            source = bitmap,
+            halfW = halfW,
+            halfH = halfH,
+            blurRadius = blurRadius,
+            pad = pad,
+            isStreak = isStreak,
+        )
 
-        for (i in copies downTo 1) {
-            val frac = i.toFloat() / copies.toFloat()
-            val dx = dirX * maxDistance * frac
-            val dy = dirY * maxDistance * frac
-            val ghostRect = RectF(baseRect).apply { offset(dx, dy) }
+        val padX = baseRect.width() * (pad.toFloat() / halfW.toFloat())
+        val padY = baseRect.height() * (pad.toFloat() / halfH.toFloat())
+        val glowBaseRect = RectF(
+            baseRect.left - padX,
+            baseRect.top - padY,
+            baseRect.right + padX,
+            baseRect.bottom + padY,
+        )
 
-            val alpha = if (isStreak) {
-                ((1f - frac * 0.78f) * 140f).roundToInt().coerceIn(22, 160)
-            } else {
-                ((1f - frac * 0.72f) * 120f).roundToInt().coerceIn(24, 130)
-            }
-            val tint = if (isStreak) {
-                if (i % 2 == 0) Color.argb(alpha, 212, 245, 226) else Color.argb(alpha, 255, 246, 214)
-            } else {
-                if (i % 2 == 0) Color.argb(alpha, 160, 206, 178) else Color.argb(alpha, 242, 224, 198)
-            }
+        val maxDistance = targetLong * (if (isStreak) 0.13f else 0.085f) * strength * pulse
 
-            val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                this.alpha = alpha
-                colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_ATOP)
-            }
-            canvas.drawBitmap(bitmap, null, ghostRect, ghostPaint)
+        // Layer 1 (farther cool soft glow)
+        val coolAlpha = ((if (isStreak) 76f else 62f) * (0.45f + 0.55f * strength)).roundToInt().coerceIn(22, 86)
+        val coolRect = RectF(glowBaseRect).apply { offset(dirX * maxDistance, dirY * maxDistance) }
+        val coolPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = coolAlpha
+            colorFilter = PorterDuffColorFilter(
+                if (isStreak) Color.argb(122, 166, 232, 224) else Color.argb(115, 158, 212, 222),
+                PorterDuff.Mode.SRC_ATOP,
+            )
         }
+        canvas.drawBitmap(glowBitmap, null, coolRect, coolPaint)
+
+        // Layer 2 (nearer warm soft glow)
+        val warmFactor = if (isStreak) 0.48f else -0.45f
+        val warmAlpha = ((if (isStreak) 102f else 82f) * (0.45f + 0.55f * strength)).roundToInt().coerceIn(28, 108)
+        val warmRect = RectF(glowBaseRect).apply {
+            offset(dirX * maxDistance * warmFactor, dirY * maxDistance * warmFactor)
+        }
+        val warmPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = warmAlpha
+            colorFilter = PorterDuffColorFilter(
+                if (isStreak) Color.argb(120, 255, 226, 178) else Color.argb(112, 248, 214, 176),
+                PorterDuff.Mode.SRC_ATOP,
+            )
+        }
+        canvas.drawBitmap(glowBitmap, null, warmRect, warmPaint)
+    }
+
+    private fun getOrCreateAfterimageGlowBitmap(
+        assetId: String,
+        frameIndex: Int,
+        source: Bitmap,
+        halfW: Int,
+        halfH: Int,
+        blurRadius: Int,
+        pad: Int,
+        isStreak: Boolean,
+    ): Bitmap {
+        val key = "afterglow_${assetId}_${frameIndex}_${System.identityHashCode(source)}_${isStreak}"
+        effectBitmapCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
+        val outW = halfW + pad * 2
+        val outH = halfH + pad * 2
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawBitmap(
+            source,
+            null,
+            RectF(pad.toFloat(), pad.toFloat(), (pad + halfW).toFloat(), (pad + halfH).toFloat()),
+            bitmapPaint,
+        )
+        fastBoxBlurInPlace(out, blurRadius, passes = 1, blurAlpha = true)
+        effectBitmapCache.put(key, out)
+        return out
     }
 
     private fun getOrCreateBorderedSticker(
@@ -1263,7 +2014,7 @@ class CanvasCompositor {
         borderStyle: StickerBorderStyle,
         glossEdge: Boolean,
     ): Bitmap {
-        val key = "border_${assetId}_${frameIndex}_${borderPx}_${borderColor}_${borderStyle.ordinal}_${glossEdge}"
+        val key = "border_${assetId}_${frameIndex}_${System.identityHashCode(source)}_${borderPx}_${borderColor}_${borderStyle.ordinal}_${glossEdge}"
         effectBitmapCache.get(key)?.let { cached ->
             if (!cached.isRecycled) return cached
         }
@@ -1358,7 +2109,7 @@ class CanvasCompositor {
         tintArgb: Long?,
     ): Bitmap {
         val bucket = (density.coerceIn(0f, 1f) * 10f).roundToInt()
-        val key = "ascii_${assetId}_${frameIndex}_${style.ordinal}_${bucket}_${invert}_${tintArgb ?: 0L}"
+        val key = "ascii_${assetId}_${frameIndex}_${System.identityHashCode(source)}_${style.ordinal}_${bucket}_${invert}_${tintArgb ?: 0L}"
         effectBitmapCache.get(key)?.let { cached ->
             if (!cached.isRecycled) return cached
         }
@@ -1459,8 +2210,13 @@ class CanvasCompositor {
         layer: PhotoCardLayer,
         assetStore: AssetStore,
         frameIndex: Int,
+        isExport: Boolean,
     ) {
-        val bitmap = assetStore.getFrameBitmap(layer.assetId, frameIndex) ?: return
+        val bitmap = assetStore.getFrameBitmap(
+            assetId = layer.assetId,
+            frameIndex = if (layer.isDynamic) frameIndex else 0,
+            allowDiskRead = isExport || !layer.isDynamic,
+        ) ?: return
         val cardW = minDim * layer.scale.coerceIn(0.18f, 1.5f)
 
         canvas.save()

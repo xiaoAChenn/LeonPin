@@ -93,7 +93,7 @@ fun CanvasStage(
     doc: CanvasDocument,
     compositor: CanvasCompositor,
     assetStore: AssetStore,
-    frameIndex: Int,
+    frameIndexProvider: () -> Int = { 0 },
     totalFrames: Int,
     assetVersion: Int,
     selectedLayerId: String?,
@@ -336,8 +336,8 @@ fun CanvasStage(
             ) {
                 // 1. Live WYSIWYG CanvasCompositor render
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    // Read reactive keys so Canvas redraws on every frame/doc/asset change
-                    val currentTick = frameIndex
+                    // Read reactive keys inside DrawScope so 12fps animation redraws only this Canvas
+                    val currentTick = frameIndexProvider()
                     val versionKey = assetVersion
                     val currentDoc = doc
                     if (versionKey >= 0 && size.width > 1f && size.height > 1f) {

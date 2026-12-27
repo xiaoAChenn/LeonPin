@@ -1308,12 +1308,13 @@ private fun LayerQueueChip(
     assetVersion: Int,
     onClick: () -> Unit,
 ) {
-    val thumbBitmap = remember(layer, assetVersion) {
-        when (layer) {
-            is CutoutStickerLayer -> assetStore.getThumbnail(layer.assetId)?.asImageBitmap()
-            is PhotoCardLayer -> assetStore.getThumbnail(layer.assetId)?.asImageBitmap()
-            is TextLayer -> null
-        }
+    val layerAssetId = when (layer) {
+        is CutoutStickerLayer -> layer.assetId
+        is PhotoCardLayer -> layer.assetId
+        is TextLayer -> null
+    }
+    val thumbBitmap = remember(layer.id, layerAssetId, assetVersion) {
+        layerAssetId?.let { assetStore.getThumbnail(it)?.asImageBitmap() }
     }
 
     Box(

@@ -79,7 +79,7 @@ class OnnxCutoutEngine(private val context: Context) {
             sourceFrames.add(working)
             val rgb320 = sampleRgb320(working)
             rgbSamples320.add(rgb320)
-            rawMasks320.add(generateMask320Bytes(working))
+            rawMasks320.add(generateMask320Bytes(rgb320))
             onProgress(index + 1, frames.size)
         }
 
@@ -169,14 +169,31 @@ class OnnxCutoutEngine(private val context: Context) {
         return target
     }
 
-    private fun generateMask320Bytes(working: Bitmap): ByteArray {
-        val rawMask = runOnnxInference(working)
-        val normMask = rawMask?.let { CutoutMath.normalizeMask(it) }
+    private fun buildRefinedMask320(rgb320: IntArray): FloatArray? {
+        val rawMask = runOnnxInferenceFromRgb320(rgb320) ?: return null
+        val expected = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
+        if (rawMask.size < expected) return null
+        val normMask = CutoutMath.normalizeMask(rawMask)
+        val guidedMask = CutoutMath.guidedRefineMask(
+            guideArgb = rgb320,
+            mask = normMask,
+            width = MODEL_INPUT_SIZE,
+            height = MODEL_INPUT_SIZE,
+        )
+        return CutoutMath.filterDominantComponents(
+            mask = guidedMask,
+            width = MODEL_INPUT_SIZE,
+            height = MODEL_INPUT_SIZE,
+        )
+    }
+
+    private fun generateMask320Bytes(rgb320: IntArray): ByteArray {
+        val refinedMask = buildRefinedMask320(rgb320)
         val expected = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
 
-        if (normMask != null && normMask.size >= expected) {
+        if (refinedMask != null && refinedMask.size >= expected) {
             val bytes = ByteArray(expected) { idx ->
-                CutoutMath.featherAlpha(normMask[idx]).toByte()
+                CutoutMath.featherAlpha(refinedMask[idx]).toByte()
             }
             // Verify mask isn't completely empty
             var visible = 0
@@ -215,14 +232,14 @@ class OnnxCutoutEngine(private val context: Context) {
     }
 
     private fun generateAlphaMask(working: Bitmap): Bitmap {
-        val rawMask = runOnnxInference(working)
-        val normMask = rawMask?.let { CutoutMath.normalizeMask(it) }
+        val rgb320 = sampleRgb320(working)
+        val refinedMask = buildRefinedMask320(rgb320)
         val w = working.width
         val h = working.height
 
-        if (normMask != null && normMask.size >= MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) {
+        if (refinedMask != null && refinedMask.size >= MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) {
             val maskPixels320 = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) { idx ->
-                val a = CutoutMath.featherAlpha(normMask[idx])
+                val a = CutoutMath.featherAlpha(refinedMask[idx])
                 (a shl 24) or 0x00FFFFFF
             }
             val mask320 = Bitmap.createBitmap(
@@ -275,23 +292,11 @@ class OnnxCutoutEngine(private val context: Context) {
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun runOnnxInference(working: Bitmap): FloatArray? {
+    private fun runOnnxInferenceFromRgb320(pixels320: IntArray): FloatArray? {
         val runtime = ensureSession() ?: return null
         val (ortEnv, ortSession, firstInput) = runtime
 
-        val resized = if (working.width == MODEL_INPUT_SIZE && working.height == MODEL_INPUT_SIZE) {
-            working
-        } else {
-            Bitmap.createScaledBitmap(working, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, true)
-        }
-
-        val pixels = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE)
-        resized.getPixels(pixels, 0, MODEL_INPUT_SIZE, 0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
-        if (resized !== working) {
-            resized.recycle()
-        }
-
-        val inputNchw = CutoutMath.preprocessRgbToNchw(pixels, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
+        val inputNchw = CutoutMath.preprocessRgbToNchw(pixels320, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE)
         val shape = longArrayOf(1L, 3L, MODEL_INPUT_SIZE.toLong(), MODEL_INPUT_SIZE.toLong())
 
         return synchronized(sessionLock) {
@@ -387,36 +392,44 @@ class OnnxCutoutEngine(private val context: Context) {
             if (sourceFrames.isEmpty()) return emptyList<Bitmap>() to CropBounds(0, 0, 1, 1)
             val baseW = sourceFrames.first().width
             val baseH = sourceFrames.first().height
-            val maskedFrames = ArrayList<Bitmap>(sourceFrames.size)
+            val maskedBuffers = ArrayList<IntArray>(sourceFrames.size)
+            val frameDims = ArrayList<Pair<Int, Int>>(sourceFrames.size)
             val validBoxes = ArrayList<CropBounds>(sourceFrames.size)
+            var scratchSrc = IntArray(baseW * baseH)
+            var scratchMask = IntArray(baseW * baseH)
 
             for (i in sourceFrames.indices) {
                 val src = sourceFrames[i]
+                val w = src.width
+                val h = src.height
+                val len = w * h
+                if (scratchSrc.size < len) {
+                    scratchSrc = IntArray(len)
+                    scratchMask = IntArray(len)
+                }
+
                 val maskBytes = masks320.getOrElse(i) { masks320.last() }
                 val smallMask = maskBytesToBitmap(maskBytes, maskWidth, maskHeight)
-                val fullMask = if (src.width == maskWidth && src.height == maskHeight) {
+                val fullMask = if (w == maskWidth && h == maskHeight) {
                     smallMask
                 } else {
-                    Bitmap.createScaledBitmap(smallMask, src.width, src.height, true).also {
+                    Bitmap.createScaledBitmap(smallMask, w, h, true).also {
                         smallMask.recycle()
                     }
                 }
-                val srcPixels = IntArray(src.width * src.height)
-                val maskPixels = IntArray(src.width * src.height)
-                src.getPixels(srcPixels, 0, src.width, 0, 0, src.width, src.height)
-                fullMask.getPixels(maskPixels, 0, src.width, 0, 0, src.width, src.height)
+                src.getPixels(scratchSrc, 0, w, 0, 0, w, h)
+                fullMask.getPixels(scratchMask, 0, w, 0, 0, w, h)
                 fullMask.recycle()
 
-                val outPixels = IntArray(srcPixels.size)
-                for (p in outPixels.indices) {
-                    val ma = (maskPixels[p] ushr 24) and 0xFF
-                    val sa = (srcPixels[p] ushr 24) and 0xFF
-                    outPixels[p] = (((sa * ma) / 255) shl 24) or (srcPixels[p] and 0x00FFFFFF)
+                val outPixels = IntArray(len)
+                for (p in 0 until len) {
+                    val ma = (scratchMask[p] ushr 24) and 0xFF
+                    val sa = (scratchSrc[p] ushr 24) and 0xFF
+                    outPixels[p] = (((sa * ma) / 255) shl 24) or (scratchSrc[p] and 0x00FFFFFF)
                 }
-                val masked = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-                masked.setPixels(outPixels, 0, src.width, 0, 0, src.width, src.height)
-                maskedFrames.add(masked)
-                CutoutMath.computeForegroundBounds(outPixels, src.width, src.height)?.let {
+                maskedBuffers.add(outPixels)
+                frameDims.add(w to h)
+                CutoutMath.computeForegroundBounds(outPixels, w, h)?.let {
                     validBoxes.add(it)
                 }
                 onProgress(i + 1, sourceFrames.size)
@@ -424,15 +437,36 @@ class OnnxCutoutEngine(private val context: Context) {
 
             val unified = CutoutMath.unionBounds(validBoxes, baseW, baseH)
                 ?: CropBounds(0, 0, baseW, baseH)
-            if (unified.left == 0 && unified.top == 0 && unified.right == baseW && unified.bottom == baseH) {
-                return maskedFrames to unified
-            }
-            val cropped = maskedFrames.map { masked ->
-                Bitmap.createBitmap(masked, unified.left, unified.top, unified.width, unified.height).also {
-                    masked.recycle()
+            val isBottomTruncated = unified.bottom >= baseH - 2
+
+            val croppedFrames = ArrayList<Bitmap>(maskedBuffers.size)
+            for (i in maskedBuffers.indices) {
+                val fullPixels = maskedBuffers[i]
+                val (w, h) = frameDims[i]
+                val left = unified.left.coerceIn(0, (w - 1).coerceAtLeast(0))
+                val top = unified.top.coerceIn(0, (h - 1).coerceAtLeast(0))
+                val right = unified.right.coerceIn(left + 1, w)
+                val bottom = unified.bottom.coerceIn(top + 1, h)
+                val cw = right - left
+                val ch = bottom - top
+
+                val croppedPixels = if (left == 0 && top == 0 && right == w && bottom == h) {
+                    fullPixels
+                } else {
+                    IntArray(cw * ch).also { dst ->
+                        for (row in 0 until ch) {
+                            System.arraycopy(fullPixels, (top + row) * w + left, dst, row * cw, cw)
+                        }
+                    }
                 }
+                CutoutMath.decontaminateEdgeColors(croppedPixels, cw, ch)
+                CutoutMath.applyBottomTruncationFade(croppedPixels, cw, ch, isBottomTruncated)
+
+                val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                bmp.setPixels(croppedPixels, 0, cw, 0, 0, cw, ch)
+                croppedFrames.add(bmp)
             }
-            return cropped to unified
+            return croppedFrames to unified
         }
 
         fun composeCutoutFromMask(source: Bitmap, mask: Bitmap): Bitmap =
@@ -460,17 +494,31 @@ class OnnxCutoutEngine(private val context: Context) {
                 outPixels[i] = (combinedAlpha shl 24) or (srcPixels[i] and 0x00FFFFFF)
             }
 
-            val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            full.setPixels(outPixels, 0, w, 0, 0, w, h)
             val bounds = CutoutMath.computeForegroundBounds(outPixels, w, h)
                 ?: CropBounds(0, 0, w, h)
-            val result = if (bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h) {
-                full
+            val cw = bounds.width
+            val ch = bounds.height
+            val croppedPixels = if (bounds.left == 0 && bounds.top == 0 && bounds.right == w && bounds.bottom == h) {
+                outPixels
             } else {
-                Bitmap.createBitmap(full, bounds.left, bounds.top, bounds.width, bounds.height).also {
-                    full.recycle()
+                IntArray(cw * ch).also { dst ->
+                    for (row in 0 until ch) {
+                        System.arraycopy(
+                            outPixels,
+                            (bounds.top + row) * w + bounds.left,
+                            dst,
+                            row * cw,
+                            cw,
+                        )
+                    }
                 }
             }
+            CutoutMath.decontaminateEdgeColors(croppedPixels, cw, ch)
+            val isBottomTruncated = bounds.bottom >= h - 2
+            CutoutMath.applyBottomTruncationFade(croppedPixels, cw, ch, isBottomTruncated)
+
+            val result = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+            result.setPixels(croppedPixels, 0, cw, 0, 0, cw, ch)
             return result to bounds
         }
     }

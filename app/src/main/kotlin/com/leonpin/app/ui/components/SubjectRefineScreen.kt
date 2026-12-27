@@ -1,15 +1,17 @@
 package com.leonpin.app.ui.components
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.graphics.Shader
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,7 +24,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,22 +57,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.leonpin.app.cutout.OnnxCutoutEngine
 import com.leonpin.app.media.CutoutRefineData
 import com.leonpin.app.media.DynamicCutoutRefineData
 import com.leonpin.app.ui.theme.LeonIcons
@@ -94,36 +91,209 @@ private enum class RefineBrushMode {
     RESTORE,
 }
 
+private sealed interface RefineHistoryCmd {
+    data class BrushStrokeCmd(
+        val mode: RefineBrushMode,
+        val radiusPx: Float,
+        val points: List<Offset>,
+    ) : RefineHistoryCmd
+
+    data object ResetToAutoCmd : RefineHistoryCmd
+}
+
+private class CheckerboardShaderHolder(
+    val tileBitmap: Bitmap,
+    val paint: AndroidPaint,
+)
+
+private fun createCheckerboardShaderHolder(tilePx: Int = 24): CheckerboardShaderHolder {
+    val size = tilePx * 2
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = AndroidCanvas(bmp)
+    val p = AndroidPaint()
+    p.color = 0xFF2B302D.toInt()
+    c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), p)
+    p.color = 0xFF393F3C.toInt()
+    c.drawRect(tilePx.toFloat(), 0f, size.toFloat(), tilePx.toFloat(), p)
+    c.drawRect(0f, tilePx.toFloat(), tilePx.toFloat(), size.toFloat(), p)
+    val shaderPaint = AndroidPaint().apply {
+        shader = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        isFilterBitmap = false
+    }
+    return CheckerboardShaderHolder(tileBitmap = bmp, paint = shaderPaint)
+}
+
+private fun drawRefineBackdrop(
+    nc: AndroidCanvas,
+    viewW: Float,
+    viewH: Float,
+    canvasBackdrop: Bitmap?,
+    showCanvasBackdrop: Boolean,
+    checkerPaint: AndroidPaint,
+    srcPaint: AndroidPaint,
+    backdropDstRect: RectF,
+    backdropScrimPaint: AndroidPaint,
+) {
+    if (showCanvasBackdrop && canvasBackdrop != null && !canvasBackdrop.isRecycled) {
+        val bw = canvasBackdrop.width.toFloat().coerceAtLeast(1f)
+        val bh = canvasBackdrop.height.toFloat().coerceAtLeast(1f)
+        val scale = max(viewW / bw, viewH / bh)
+        val drawW = bw * scale
+        val drawH = bh * scale
+        val left = (viewW - drawW) * 0.5f
+        val top = (viewH - drawH) * 0.5f
+        backdropDstRect.set(left, top, left + drawW, top + drawH)
+        nc.drawBitmap(canvasBackdrop, null, backdropDstRect, srcPaint)
+        nc.drawRect(0f, 0f, viewW, viewH, backdropScrimPaint)
+    } else {
+        nc.drawRect(0f, 0f, viewW, viewH, checkerPaint)
+    }
+}
+
+@Composable
+private fun BackdropModeTogglePill(
+    showBackdrop: Boolean,
+    onToggle: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.clickable(onClick = onToggle),
+        shape = RoundedCornerShape(50),
+        color = if (showBackdrop) Color(0xFF2C4534) else Color(0xFF2A312D),
+        border = BorderStroke(
+            1.dp,
+            if (showBackdrop) Color(0xFF69AD7D) else Color(0xFF424C46),
+        ),
+    ) {
+        Text(
+            text = if (showBackdrop) "透视画布" else "棋盘格",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            color = if (showBackdrop) Color(0xFFC5EBD0) else Color(0xFFD5DCD6),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+private fun configureMaskBrushPaint(
+    paint: AndroidPaint,
+    mode: RefineBrushMode,
+    radiusImgPx: Float,
+    clearXfermode: PorterDuffXfermode,
+) {
+    paint.strokeWidth = (radiusImgPx * 2f).coerceAtLeast(4f)
+    if (mode == RefineBrushMode.ERASE) {
+        paint.xfermode = clearXfermode
+        paint.color = AndroidColor.TRANSPARENT
+    } else {
+        paint.xfermode = null
+        paint.color = AndroidColor.WHITE
+    }
+}
+
+private fun drawBrushCommandOnCanvas(
+    canvas: AndroidCanvas,
+    cmd: RefineHistoryCmd.BrushStrokeCmd,
+    maskPaint: AndroidPaint,
+    clearXfermode: PorterDuffXfermode,
+    path: AndroidPath,
+) {
+    val pts = cmd.points
+    if (pts.isEmpty()) return
+    configureMaskBrushPaint(maskPaint, cmd.mode, cmd.radiusPx, clearXfermode)
+    path.reset()
+    val first = pts[0]
+    path.moveTo(first.x, first.y)
+    if (pts.size == 1) {
+        path.lineTo(first.x + 0.1f, first.y + 0.1f)
+    } else {
+        for (i in 1 until pts.size) {
+            path.lineTo(pts[i].x, pts[i].y)
+        }
+    }
+    canvas.drawPath(path, maskPaint)
+}
+
+private fun replayStaticMaskCommands(
+    workingCanvas: AndroidCanvas,
+    baseMask: Bitmap,
+    autoMask: Bitmap,
+    commands: List<RefineHistoryCmd>,
+    maskPaint: AndroidPaint,
+    clearPaint: AndroidPaint,
+    srcPaint: AndroidPaint,
+    clearXfermode: PorterDuffXfermode,
+    path: AndroidPath,
+) {
+    val lastResetIdx = commands.indexOfLast { it is RefineHistoryCmd.ResetToAutoCmd }
+    val startMask = if (lastResetIdx >= 0) autoMask else baseMask
+    val startIdx = if (lastResetIdx >= 0) lastResetIdx + 1 else 0
+
+    workingCanvas.drawPaint(clearPaint)
+    workingCanvas.drawBitmap(startMask, 0f, 0f, srcPaint)
+
+    for (i in startIdx until commands.size) {
+        val cmd = commands[i]
+        if (cmd is RefineHistoryCmd.BrushStrokeCmd) {
+            drawBrushCommandOnCanvas(workingCanvas, cmd, maskPaint, clearXfermode, path)
+        }
+    }
+}
+
+private fun createRefinePreviewBitmap(source: Bitmap): Bitmap {
+    val maxSide = 140
+    val scale = min(
+        maxSide.toFloat() / source.width.coerceAtLeast(1),
+        maxSide.toFloat() / source.height.coerceAtLeast(1),
+    )
+    val w = (source.width * scale).toInt().coerceAtLeast(16)
+    val h = (source.height * scale).toInt().coerceAtLeast(16)
+    return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+}
+
+private fun updateRefinePreviewInPlace(
+    previewCanvas: AndroidCanvas,
+    previewDstRect: RectF,
+    source: Bitmap,
+    mask: Bitmap,
+    clearPaint: AndroidPaint,
+    srcPaint: AndroidPaint,
+    dstInPaint: AndroidPaint,
+) {
+    previewCanvas.drawPaint(clearPaint)
+    val save = previewCanvas.saveLayer(previewDstRect, null)
+    previewCanvas.drawBitmap(source, null, previewDstRect, srcPaint)
+    previewCanvas.drawBitmap(mask, null, previewDstRect, dstInPaint)
+    previewCanvas.restoreToCount(save)
+}
+
 @Composable
 fun SubjectRefineScreen(
     refineData: CutoutRefineData,
+    canvasBackdrop: Bitmap? = null,
     onCancel: () -> Unit,
     onComplete: (editedMask: Bitmap) -> Unit,
 ) {
-    var workingMask by remember(refineData) {
-        mutableStateOf(refineData.currentMask.copy(Bitmap.Config.ARGB_8888, true))
+    val workingMask = remember(refineData) {
+        refineData.currentMask.copy(Bitmap.Config.ARGB_8888, true)
     }
-    val undoMasks = remember(refineData) { mutableStateListOf<Bitmap>() }
-    var strokeVersion by remember { mutableIntStateOf(0) }
+    val workingCanvas = remember(workingMask) { AndroidCanvas(workingMask) }
+    val commandStack = remember(refineData) { mutableStateListOf<RefineHistoryCmd>() }
+
+    var strokeVersion by remember(refineData) { mutableIntStateOf(0) }
+    var previewVersion by remember(refineData) { mutableIntStateOf(0) }
     var brushMode by remember { mutableStateOf(RefineBrushMode.ERASE) }
+    var preferCanvasBackdrop by remember(refineData) { mutableStateOf(true) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
     var brushRadiusPx by remember { mutableFloatStateOf(38f) }
     var cursorPos by remember { mutableStateOf<Offset?>(null) }
 
-    // Small live preview bitmap updated after each stroke
-    var previewThumb by remember(refineData) {
-        mutableStateOf(buildRefinePreview(refineData.source, workingMask))
+    val checkerHolder = remember { createCheckerboardShaderHolder(24) }
+    val clearXfermode = remember { PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+    val clearPaint = remember(clearXfermode) {
+        AndroidPaint().apply { xfermode = clearXfermode }
     }
-
-    DisposableEffect(refineData) {
-        onDispose {
-            undoMasks.forEach { if (!it.isRecycled) it.recycle() }
-            undoMasks.clear()
-        }
-    }
-
     val maskPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             style = AndroidPaint.Style.STROKE
@@ -139,13 +309,61 @@ fun SubjectRefineScreen(
     val srcPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
     }
+    val ghostPaint = remember {
+        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG).apply {
+            alpha = 68
+        }
+    }
+    val backdropScrimPaint = remember {
+        AndroidPaint().apply { color = 0x26000000 }
+    }
+    val replayPath = remember { AndroidPath() }
+    val dstRect = remember { RectF() }
+    val backdropDstRect = remember { RectF() }
+
+    // Reusable 140px preview bitmap updated in place after strokes / undo / reset
+    val previewThumb = remember(refineData) { createRefinePreviewBitmap(refineData.source) }
+    val previewCanvas = remember(previewThumb) { AndroidCanvas(previewThumb) }
+    val previewDstRect = remember(previewThumb) {
+        RectF(0f, 0f, previewThumb.width.toFloat(), previewThumb.height.toFloat())
+    }
+    val previewDrawRect = remember { RectF() }
+
+    LaunchedEffect(refineData, workingMask) {
+        updateRefinePreviewInPlace(
+            previewCanvas = previewCanvas,
+            previewDstRect = previewDstRect,
+            source = refineData.source,
+            mask = workingMask,
+            clearPaint = clearPaint,
+            srcPaint = srcPaint,
+            dstInPaint = dstInPaint,
+        )
+        previewVersion += 1
+    }
+
+    DisposableEffect(refineData, workingMask, previewThumb) {
+        onDispose {
+            commandStack.clear()
+            if (!workingMask.isRecycled) workingMask.recycle()
+            if (!previewThumb.isRecycled) previewThumb.recycle()
+        }
+    }
+
+    DisposableEffect(checkerHolder) {
+        onDispose {
+            if (!checkerHolder.tileBitmap.isRecycled) checkerHolder.tileBitmap.recycle()
+        }
+    }
+
+    val hasBackdrop = canvasBackdrop != null && !canvasBackdrop.isRecycled
+    val showBackdrop = preferCanvasBackdrop && hasBackdrop
 
     val latestMode by rememberUpdatedState(brushMode)
     val latestZoom by rememberUpdatedState(zoom)
     val latestPanX by rememberUpdatedState(panX)
     val latestPanY by rememberUpdatedState(panY)
     val latestBrushRadius by rememberUpdatedState(brushRadiusPx)
-    val latestMask by rememberUpdatedState(workingMask)
 
     Dialog(
         onDismissRequest = onCancel,
@@ -164,7 +382,7 @@ fun SubjectRefineScreen(
                     .statusBarsPadding()
                     .navigationBarsPadding(),
             ) {
-                // Top bar: 取消 | 精修主体 | 完成
+                // Top bar: 取消 | 精修主体 (+ 透视画布/棋盘格开关) | 完成
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -182,12 +400,23 @@ fun SubjectRefineScreen(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
-                    Text(
-                        text = "精修主体",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "精修主体",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (hasBackdrop) {
+                            BackdropModeTogglePill(
+                                showBackdrop = showBackdrop,
+                                onToggle = { preferCanvasBackdrop = !preferCanvasBackdrop },
+                            )
+                        }
+                    }
                     Surface(
                         modifier = Modifier.clickable {
                             onComplete(workingMask.copy(Bitmap.Config.ARGB_8888, false))
@@ -205,7 +434,7 @@ fun SubjectRefineScreen(
                     }
                 }
 
-                // Checkerboard editing canvas
+                // Editing canvas (1-draw-call BitmapShader checkerboard or real canvas backdrop)
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
@@ -226,11 +455,12 @@ fun SubjectRefineScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .pointerInput(refineData, viewW, viewH) {
                                 awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    var snapshotPushed = false
+                                    awaitFirstDown(requireUnconsumed = false)
                                     var isMultiTouch = false
                                     var lastImgPt: Offset? = null
-                                    val activePath = AndroidPath()
+                                    var strokeMode = latestMode
+                                    var strokeRadiusImgPx = 4f
+                                    var strokePoints: ArrayList<Offset>? = null
 
                                     fun screenToImg(pt: Offset): Offset {
                                         val s = baseScale * latestZoom
@@ -242,27 +472,6 @@ fun SubjectRefineScreen(
                                             x = (pt.x - left) / s,
                                             y = (pt.y - top) / s,
                                         )
-                                    }
-
-                                    fun pushUndoIfNeeded() {
-                                        if (snapshotPushed) return
-                                        snapshotPushed = true
-                                        if (undoMasks.size >= 16) {
-                                            undoMasks.removeAt(0).recycle()
-                                        }
-                                        undoMasks.add(latestMask.copy(Bitmap.Config.ARGB_8888, true))
-                                    }
-
-                                    fun configurePaint() {
-                                        val s = baseScale * latestZoom
-                                        maskPaint.strokeWidth = (latestBrushRadius * 2f / s).coerceAtLeast(4f)
-                                        if (latestMode == RefineBrushMode.ERASE) {
-                                            maskPaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-                                            maskPaint.color = AndroidColor.TRANSPARENT
-                                        } else {
-                                            maskPaint.xfermode = null
-                                            maskPaint.color = AndroidColor.WHITE
-                                        }
                                     }
 
                                     while (true) {
@@ -290,40 +499,74 @@ fun SubjectRefineScreen(
                                             val screenPt = ch.position
                                             cursorPos = screenPt
                                             val imgPt = screenToImg(screenPt)
-                                            pushUndoIfNeeded()
-                                            configurePaint()
 
-                                            val maskCanvas = AndroidCanvas(latestMask)
-                                            if (lastImgPt == null) {
-                                                activePath.reset()
-                                                activePath.moveTo(imgPt.x, imgPt.y)
-                                                activePath.lineTo(imgPt.x + 0.1f, imgPt.y + 0.1f)
-                                                maskCanvas.drawPath(activePath, maskPaint)
-                                            } else {
-                                                activePath.lineTo(imgPt.x, imgPt.y)
-                                                maskCanvas.drawLine(
-                                                    lastImgPt.x,
-                                                    lastImgPt.y,
+                                            if (strokePoints == null) {
+                                                val s = baseScale * latestZoom
+                                                strokeMode = latestMode
+                                                strokeRadiusImgPx = (latestBrushRadius / s).coerceAtLeast(2f)
+                                                strokePoints = ArrayList<Offset>(32).apply { add(imgPt) }
+                                                configureMaskBrushPaint(
+                                                    maskPaint,
+                                                    strokeMode,
+                                                    strokeRadiusImgPx,
+                                                    clearXfermode,
+                                                )
+                                                workingCanvas.drawLine(
                                                     imgPt.x,
                                                     imgPt.y,
+                                                    imgPt.x + 0.1f,
+                                                    imgPt.y + 0.1f,
                                                     maskPaint,
                                                 )
+                                                lastImgPt = imgPt
+                                                strokeVersion += 1
+                                            } else {
+                                                val prev = lastImgPt ?: imgPt
+                                                if (hypot(imgPt.x - prev.x, imgPt.y - prev.y) >= 0.5f) {
+                                                    strokePoints.add(imgPt)
+                                                    workingCanvas.drawLine(
+                                                        prev.x,
+                                                        prev.y,
+                                                        imgPt.x,
+                                                        imgPt.y,
+                                                        maskPaint,
+                                                    )
+                                                    lastImgPt = imgPt
+                                                    strokeVersion += 1
+                                                }
                                             }
-                                            lastImgPt = imgPt
-                                            strokeVersion += 1
                                             ch.consume()
                                         }
                                     }
 
                                     cursorPos = null
-                                    if (snapshotPushed) {
-                                        previewThumb = buildRefinePreview(refineData.source, latestMask)
+                                    val finishedPoints = strokePoints
+                                    if (finishedPoints != null && finishedPoints.isNotEmpty()) {
+                                        if (commandStack.size >= MAX_STATIC_UNDO_COMMANDS) {
+                                            commandStack.removeAt(0)
+                                        }
+                                        commandStack.add(
+                                            RefineHistoryCmd.BrushStrokeCmd(
+                                                mode = strokeMode,
+                                                radiusPx = strokeRadiusImgPx,
+                                                points = finishedPoints,
+                                            ),
+                                        )
+                                        updateRefinePreviewInPlace(
+                                            previewCanvas = previewCanvas,
+                                            previewDstRect = previewDstRect,
+                                            source = refineData.source,
+                                            mask = workingMask,
+                                            clearPaint = clearPaint,
+                                            srcPaint = srcPaint,
+                                            dstInPaint = dstInPaint,
+                                        )
+                                        previewVersion += 1
                                     }
                                 }
                             },
                     ) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            // Read reactive state
                             val tick = strokeVersion
                             val s = baseScale * zoom
                             val drawW = imgW * s
@@ -331,28 +574,26 @@ fun SubjectRefineScreen(
                             val left = (size.width - drawW) * 0.5f + panX
                             val top = (size.height - drawH) * 0.5f + panY
 
-                            // 1. Dark-light checkerboard backdrop
-                            val tile = 24f
-                            val cols = (size.width / tile).toInt() + 1
-                            val rows = (size.height / tile).toInt() + 1
-                            for (r in 0 until rows) {
-                                for (c in 0 until cols) {
-                                    drawRect(
-                                        color = if ((r + c) % 2 == 0) Color(0xFF2B302D) else Color(0xFF393F3C),
-                                        topLeft = Offset(c * tile, r * tile),
-                                        size = Size(tile, tile),
-                                    )
-                                }
-                            }
+                            drawIntoCanvas { composeCanvas ->
+                                val nc = composeCanvas.nativeCanvas
 
-                            // 2. Masked subject rendered smoothly via native saveLayer + DST_IN
-                            if (tick >= 0) {
-                                drawIntoCanvas { composeCanvas ->
-                                    val nc = composeCanvas.nativeCanvas
-                                    val dstRect = android.graphics.RectF(left, top, left + drawW, top + drawH)
-                                    // Faint ghost of original image when in RESTORE mode so user sees what can be painted back
+                                // 1. Single draw call backdrop (real canvas snapshot or 48x48 BitmapShader checkerboard)
+                                drawRefineBackdrop(
+                                    nc = nc,
+                                    viewW = size.width,
+                                    viewH = size.height,
+                                    canvasBackdrop = canvasBackdrop,
+                                    showCanvasBackdrop = showBackdrop,
+                                    checkerPaint = checkerHolder.paint,
+                                    srcPaint = srcPaint,
+                                    backdropDstRect = backdropDstRect,
+                                    backdropScrimPaint = backdropScrimPaint,
+                                )
+
+                                // 2. Masked subject rendered smoothly via native saveLayer + DST_IN
+                                if (tick >= 0 && !workingMask.isRecycled) {
+                                    dstRect.set(left, top, left + drawW, top + drawH)
                                     if (brushMode == RefineBrushMode.RESTORE) {
-                                        val ghostPaint = AndroidPaint(srcPaint).apply { alpha = 68 }
                                         nc.drawBitmap(refineData.source, null, dstRect, ghostPaint)
                                     }
                                     val save = nc.saveLayer(dstRect, null)
@@ -386,7 +627,7 @@ fun SubjectRefineScreen(
                     }
                 }
 
-                // Bottom refine toolbar (matches Pinple: hint + preview + zoom/brush sliders + 2x2 actions)
+                // Bottom refine toolbar (hint + preview + zoom/brush sliders + 2x2 actions)
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     color = Color(0xFF1B201D),
@@ -422,12 +663,26 @@ fun SubjectRefineScreen(
                                     .border(1.dp, Color(0xFF47524C), RoundedCornerShape(12.dp)),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Image(
-                                    bitmap = previewThumb.asImageBitmap(),
-                                    contentDescription = "实时预览",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize().padding(3.dp),
-                                )
+                                Canvas(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(3.dp),
+                                ) {
+                                    val pv = previewVersion
+                                    if (pv >= 0 && !previewThumb.isRecycled) {
+                                        val pw = previewThumb.width.toFloat().coerceAtLeast(1f)
+                                        val ph = previewThumb.height.toFloat().coerceAtLeast(1f)
+                                        val fit = min(size.width / pw, size.height / ph)
+                                        val dw = pw * fit
+                                        val dh = ph * fit
+                                        val ox = (size.width - dw) * 0.5f
+                                        val oy = (size.height - dh) * 0.5f
+                                        previewDrawRect.set(ox, oy, ox + dw, oy + dh)
+                                        drawIntoCanvas { c ->
+                                            c.nativeCanvas.drawBitmap(previewThumb, null, previewDrawRect, srcPaint)
+                                        }
+                                    }
+                                }
                             }
 
                             Column(modifier = Modifier.weight(1f)) {
@@ -481,15 +736,33 @@ fun SubjectRefineScreen(
                                 icon = LeonIcons.Undo,
                                 label = "撤销",
                                 active = false,
-                                enabled = undoMasks.isNotEmpty(),
+                                enabled = commandStack.isNotEmpty(),
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    if (undoMasks.isNotEmpty()) {
-                                        val prev = undoMasks.removeAt(undoMasks.lastIndex)
-                                        workingMask.recycle()
-                                        workingMask = prev
+                                    if (commandStack.isNotEmpty()) {
+                                        commandStack.removeAt(commandStack.lastIndex)
+                                        replayStaticMaskCommands(
+                                            workingCanvas = workingCanvas,
+                                            baseMask = refineData.currentMask,
+                                            autoMask = refineData.autoMask,
+                                            commands = commandStack,
+                                            maskPaint = maskPaint,
+                                            clearPaint = clearPaint,
+                                            srcPaint = srcPaint,
+                                            clearXfermode = clearXfermode,
+                                            path = replayPath,
+                                        )
                                         strokeVersion += 1
-                                        previewThumb = buildRefinePreview(refineData.source, workingMask)
+                                        updateRefinePreviewInPlace(
+                                            previewCanvas = previewCanvas,
+                                            previewDstRect = previewDstRect,
+                                            source = refineData.source,
+                                            mask = workingMask,
+                                            clearPaint = clearPaint,
+                                            srcPaint = srcPaint,
+                                            dstInPaint = dstInPaint,
+                                        )
+                                        previewVersion += 1
                                     }
                                 },
                             )
@@ -499,11 +772,23 @@ fun SubjectRefineScreen(
                                 active = false,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    if (undoMasks.size >= 16) undoMasks.removeAt(0).recycle()
-                                    undoMasks.add(workingMask.copy(Bitmap.Config.ARGB_8888, true))
-                                    workingMask = refineData.autoMask.copy(Bitmap.Config.ARGB_8888, true)
+                                    if (commandStack.size >= MAX_STATIC_UNDO_COMMANDS) {
+                                        commandStack.removeAt(0)
+                                    }
+                                    commandStack.add(RefineHistoryCmd.ResetToAutoCmd)
+                                    workingCanvas.drawPaint(clearPaint)
+                                    workingCanvas.drawBitmap(refineData.autoMask, 0f, 0f, srcPaint)
                                     strokeVersion += 1
-                                    previewThumb = buildRefinePreview(refineData.source, workingMask)
+                                    updateRefinePreviewInPlace(
+                                        previewCanvas = previewCanvas,
+                                        previewDstRect = previewDstRect,
+                                        source = refineData.source,
+                                        mask = workingMask,
+                                        clearPaint = clearPaint,
+                                        srcPaint = srcPaint,
+                                        dstInPaint = dstInPaint,
+                                    )
+                                    previewVersion += 1
                                 },
                             )
                         }
@@ -597,31 +882,47 @@ private fun RefineActionButton(
     }
 }
 
-private fun buildRefinePreview(source: Bitmap, mask: Bitmap): Bitmap {
-    val maxSide = 140
-    val scale = min(maxSide.toFloat() / source.width.coerceAtLeast(1), maxSide.toFloat() / source.height.coerceAtLeast(1))
-    val w = (source.width * scale).toInt().coerceAtLeast(16)
-    val h = (source.height * scale).toInt().coerceAtLeast(16)
-    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val c = AndroidCanvas(out)
-    val dst = android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
-    val p = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
-    val save = c.saveLayer(dst, null)
-    c.drawBitmap(source, null, dst, p)
-    p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
-    c.drawBitmap(mask, null, dst, p)
-    c.restoreToCount(save)
-    return out
-}
-
 private data class DynamicUndoEntry(
     val frameIndex: Int,
     val previousDelta: ByteArray?,
 )
 
+private class DynamicMaskSyncTracker {
+    var lastFrame: Int = -1
+    var lastStrokeVersion: Int = -1
+    var lastPropagatedRef: List<ByteArray>? = null
+}
+
+private fun updateDynamicMaskBitmapInPlace(
+    bitmap: Bitmap,
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    baseAuto: ByteArray,
+    directDelta: ByteArray?,
+    propagated: ByteArray,
+) {
+    val count = min(pixels.size, baseAuto.size)
+    if (directDelta != null) {
+        val scale = 255f / 127f
+        for (i in 0 until count) {
+            val base = baseAuto[i].toInt() and 0xFF
+            val adj = (base + directDelta[i].toInt() * scale).roundToInt().coerceIn(0, 255)
+            pixels[i] = (adj shl 24) or 0x00FFFFFF
+        }
+    } else {
+        for (i in 0 until count) {
+            val a = propagated[i].toInt() and 0xFF
+            pixels[i] = (a shl 24) or 0x00FFFFFF
+        }
+    }
+    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+}
+
 @Composable
 fun DynamicSubjectRefineScreen(
     refineData: DynamicCutoutRefineData,
+    canvasBackdrop: Bitmap? = null,
     onCancel: () -> Unit,
     onComplete: (keyframeDeltas: Map<Int, ByteArray>) -> Unit,
 ) {
@@ -644,6 +945,7 @@ fun DynamicSubjectRefineScreen(
     var keyframeVersion by remember(refineData) { mutableIntStateOf(0) }
     var strokeVersion by remember(refineData) { mutableIntStateOf(0) }
     var brushMode by remember { mutableStateOf(RefineBrushMode.ERASE) }
+    var preferCanvasBackdrop by remember(refineData) { mutableStateOf(true) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
@@ -652,6 +954,28 @@ fun DynamicSubjectRefineScreen(
 
     var propagatedMasks by remember(refineData) {
         mutableStateOf(refineData.autoMasks)
+    }
+
+    // Single reusable 320x320 mutable mask Bitmap + IntArray: 0 allocations while painting
+    val activeMaskBitmap = remember(maskW, maskH) {
+        Bitmap.createBitmap(maskW, maskH, Bitmap.Config.ARGB_8888)
+    }
+    val activeMaskPixels = remember(maskW, maskH) {
+        IntArray(maskW * maskH)
+    }
+    val maskSyncTracker = remember(refineData, activeMaskBitmap) { DynamicMaskSyncTracker() }
+    val checkerHolder = remember { createCheckerboardShaderHolder(24) }
+
+    DisposableEffect(activeMaskBitmap) {
+        onDispose {
+            if (!activeMaskBitmap.isRecycled) activeMaskBitmap.recycle()
+        }
+    }
+
+    DisposableEffect(checkerHolder) {
+        onDispose {
+            if (!checkerHolder.tileBitmap.isRecycled) checkerHolder.tileBitmap.recycle()
+        }
     }
 
     // Recompute propagated masks across all frames whenever keyframes change
@@ -680,23 +1004,8 @@ fun DynamicSubjectRefineScreen(
         }
     }
 
-    val currentSource = refineData.sourceFrames[currentFrame.coerceIn(0, frameCount - 1)]
-
-    // Live 320x320 display mask bitmap for the current frame
-    val activeMaskBitmap = remember(currentFrame, propagatedMasks, strokeVersion) {
-        val baseAuto = refineData.autoMasks[currentFrame.coerceIn(0, frameCount - 1)]
-        val directDelta = keyframeDeltas[currentFrame]
-        val bytes = if (directDelta != null) {
-            ByteArray(maskW * maskH) { i ->
-                val base = baseAuto[i].toInt() and 0xFF
-                val adj = base + (directDelta[i].toInt() * (255f / 127f))
-                adj.roundToInt().coerceIn(0, 255).toByte()
-            }
-        } else {
-            propagatedMasks.getOrElse(currentFrame) { baseAuto }
-        }
-        OnnxCutoutEngine.maskBytesToBitmap(bytes, maskW, maskH)
-    }
+    val safeFrameIdx = currentFrame.coerceIn(0, frameCount - 1)
+    val currentSource = refineData.sourceFrames[safeFrameIdx]
 
     val dstInPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG).apply {
@@ -706,6 +1015,19 @@ fun DynamicSubjectRefineScreen(
     val srcPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
     }
+    val ghostPaint = remember {
+        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG).apply {
+            alpha = 68
+        }
+    }
+    val backdropScrimPaint = remember {
+        AndroidPaint().apply { color = 0x26000000 }
+    }
+    val dstRect = remember { RectF() }
+    val backdropDstRect = remember { RectF() }
+
+    val hasBackdrop = canvasBackdrop != null && !canvasBackdrop.isRecycled
+    val showBackdrop = preferCanvasBackdrop && hasBackdrop
 
     val latestMode by rememberUpdatedState(brushMode)
     val latestZoom by rememberUpdatedState(zoom)
@@ -750,12 +1072,23 @@ fun DynamicSubjectRefineScreen(
                         fontWeight = FontWeight.Medium,
                     )
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "精修动态主体",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "精修动态主体",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (hasBackdrop) {
+                                BackdropModeTogglePill(
+                                    showBackdrop = showBackdrop,
+                                    onToggle = { preferCanvasBackdrop = !preferCanvasBackdrop },
+                                )
+                            }
+                        }
                         Text(
                             text = if (keyframeDeltas.isEmpty()) {
                                 "已启用自动时序稳定 · 可修首/中/尾或任意帧"
@@ -784,7 +1117,7 @@ fun DynamicSubjectRefineScreen(
                     }
                 }
 
-                // Checkerboard editing canvas
+                // Editing canvas
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
@@ -900,31 +1233,56 @@ fun DynamicSubjectRefineScreen(
                     ) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val tick = strokeVersion
+                            val frameIdx = safeFrameIdx
+                            val masks = propagatedMasks
+
+                            // Sync reusable 320x320 mask Bitmap in place only when frame/stroke/propagation changed
+                            if (!activeMaskBitmap.isRecycled &&
+                                (maskSyncTracker.lastFrame != frameIdx ||
+                                    maskSyncTracker.lastStrokeVersion != tick ||
+                                    maskSyncTracker.lastPropagatedRef !== masks)
+                            ) {
+                                val baseAuto = refineData.autoMasks[frameIdx]
+                                val directDelta = keyframeDeltas[frameIdx]
+                                val prop = masks.getOrElse(frameIdx) { baseAuto }
+                                updateDynamicMaskBitmapInPlace(
+                                    bitmap = activeMaskBitmap,
+                                    pixels = activeMaskPixels,
+                                    width = maskW,
+                                    height = maskH,
+                                    baseAuto = baseAuto,
+                                    directDelta = directDelta,
+                                    propagated = prop,
+                                )
+                                maskSyncTracker.lastFrame = frameIdx
+                                maskSyncTracker.lastStrokeVersion = tick
+                                maskSyncTracker.lastPropagatedRef = masks
+                            }
+
                             val s = baseScale * zoom
                             val drawW = imgW * s
                             val drawH = imgH * s
                             val left = (size.width - drawW) * 0.5f + panX
                             val top = (size.height - drawH) * 0.5f + panY
 
-                            val tile = 24f
-                            val cols = (size.width / tile).toInt() + 1
-                            val rows = (size.height / tile).toInt() + 1
-                            for (r in 0 until rows) {
-                                for (c in 0 until cols) {
-                                    drawRect(
-                                        color = if ((r + c) % 2 == 0) Color(0xFF2B302D) else Color(0xFF393F3C),
-                                        topLeft = Offset(c * tile, r * tile),
-                                        size = Size(tile, tile),
-                                    )
-                                }
-                            }
+                            drawIntoCanvas { composeCanvas ->
+                                val nc = composeCanvas.nativeCanvas
 
-                            if (tick >= 0) {
-                                drawIntoCanvas { composeCanvas ->
-                                    val nc = composeCanvas.nativeCanvas
-                                    val dstRect = android.graphics.RectF(left, top, left + drawW, top + drawH)
+                                drawRefineBackdrop(
+                                    nc = nc,
+                                    viewW = size.width,
+                                    viewH = size.height,
+                                    canvasBackdrop = canvasBackdrop,
+                                    showCanvasBackdrop = showBackdrop,
+                                    checkerPaint = checkerHolder.paint,
+                                    srcPaint = srcPaint,
+                                    backdropDstRect = backdropDstRect,
+                                    backdropScrimPaint = backdropScrimPaint,
+                                )
+
+                                if (tick >= 0 && !activeMaskBitmap.isRecycled) {
+                                    dstRect.set(left, top, left + drawW, top + drawH)
                                     if (brushMode == RefineBrushMode.RESTORE && !isPreviewPlaying) {
-                                        val ghostPaint = AndroidPaint(srcPaint).apply { alpha = 68 }
                                         nc.drawBitmap(currentSource, null, dstRect, ghostPaint)
                                     }
                                     val save = nc.saveLayer(dstRect, null)
@@ -1269,3 +1627,5 @@ private fun paintStrokeOnDelta(
         }
     }
 }
+
+private const val MAX_STATIC_UNDO_COMMANDS = 64

@@ -80,4 +80,29 @@ class CanvasDocumentTest {
         assertEquals("fresh", stack.current)
         assertFalse(stack.canUndo)
     }
+
+    @Test
+    fun `UndoStack allStates and redo track history consistently`() {
+        val stack = UndoStack(initial = "s0", maxSize = 4)
+        assertEquals(listOf("s0"), stack.allStates())
+        assertFalse(stack.canRedo)
+
+        stack.push("s1")
+        stack.push("s2")
+        assertEquals(listOf("s0", "s1", "s2"), stack.allStates())
+
+        assertEquals("s1", stack.undo())
+        assertTrue(stack.canRedo)
+        assertEquals(setOf("s0", "s1", "s2"), stack.allStates().toSet())
+
+        assertEquals("s2", stack.redo())
+        assertFalse(stack.canRedo)
+        assertEquals(listOf("s0", "s1", "s2"), stack.allStates())
+
+        // Pushing a new branch after undo clears redo history
+        assertEquals("s1", stack.undo())
+        stack.push("s3")
+        assertFalse(stack.canRedo)
+        assertEquals(listOf("s0", "s1", "s3"), stack.allStates())
+    }
 }

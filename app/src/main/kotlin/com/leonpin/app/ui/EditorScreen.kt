@@ -1,5 +1,6 @@
 package com.leonpin.app.ui
 
+import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +41,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import com.leonpin.app.media.AssetStore
 import com.leonpin.app.media.LocalGalleryRepository
 import com.leonpin.app.render.CanvasCompositor
@@ -80,6 +91,18 @@ fun EditorScreen(
     var galleryRequest by remember { mutableStateOf<GalleryPickerRequest?>(null) }
     var systemPickRequest by remember { mutableStateOf<GalleryPickerRequest?>(null) }
     var systemPickKeepLive by remember { mutableStateOf(true) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, state) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            state.setForegroundActive(true)
+            try {
+                awaitCancellation()
+            } finally {
+                state.setForegroundActive(false)
+            }
+        }
+    }
 
     val singleSystemPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -160,7 +183,7 @@ fun EditorScreen(
                 doc = state.doc,
                 compositor = compositor,
                 assetStore = assetStore,
-                frameIndex = state.currentFrame,
+                frameIndexProvider = { state.currentFrame },
                 totalFrames = state.effectiveTotalFrames(),
                 assetVersion = state.assetVersion,
                 selectedLayerId = state.selectedLayerId,
@@ -300,9 +323,55 @@ fun EditorScreen(
             SubEditorMode.REFINE_CUTOUT -> {
                 val dynRefine = state.pendingDynamicRefineData
                 val staticRefine = state.pendingRefineData
+                val refineLayerId = state.pendingRefineLayerId
+                var refineBackdrop by remember(refineLayerId) { mutableStateOf<Bitmap?>(null) }
+
+                LaunchedEffect(refineLayerId, state.doc, state.assetVersion) {
+                    val snapshotDoc = state.doc.copy(
+                        layers = state.doc.layers.filterNot { it.id == refineLayerId },
+                    )
+                    val aspect = snapshotDoc.aspect.ratioWidth / snapshotDoc.aspect.ratioHeight
+                    val maxSide = 540
+                    val bw = if (aspect >= 1f) maxSide else (maxSide * aspect).roundToInt().coerceAtLeast(120)
+                    val bh = if (aspect >= 1f) (maxSide / aspect).roundToInt().coerceAtLeast(120) else maxSide
+                    val rendered = withContext(Dispatchers.Default) {
+                        runCatching {
+                            compositor.renderToBitmap(
+                                width = bw,
+                                height = bh,
+                                doc = snapshotDoc,
+                                assetStore = assetStore,
+                                frameIndex = 0,
+                                totalFrames = 1,
+                                isExport = false,
+                            )
+                        }.getOrNull()
+                    }
+                    if (!isActive) {
+                        rendered?.let { if (!it.isRecycled) it.recycle() }
+                        return@LaunchedEffect
+                    }
+                    val prev = refineBackdrop
+                    refineBackdrop = rendered
+                    if (prev != null && prev !== rendered && !prev.isRecycled) {
+                        prev.recycle()
+                    }
+                }
+
+                DisposableEffect(refineLayerId) {
+                    onDispose {
+                        val old = refineBackdrop
+                        refineBackdrop = null
+                        if (old != null && !old.isRecycled) {
+                            old.recycle()
+                        }
+                    }
+                }
+
                 if (dynRefine != null) {
                     DynamicSubjectRefineScreen(
                         refineData = dynRefine,
+                        canvasBackdrop = refineBackdrop,
                         onCancel = { state.dismissCutoutRefiner() },
                         onComplete = { keyframeDeltas ->
                             state.commitDynamicRefinedCutout(keyframeDeltas) {
@@ -313,6 +382,7 @@ fun EditorScreen(
                 } else if (staticRefine != null) {
                     SubjectRefineScreen(
                         refineData = staticRefine,
+                        canvasBackdrop = refineBackdrop,
                         onCancel = { state.dismissCutoutRefiner() },
                         onComplete = { editedMask ->
                             state.commitRefinedCutout(editedMask) {

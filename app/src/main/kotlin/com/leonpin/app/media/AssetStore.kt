@@ -8,11 +8,15 @@ import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlin.math.max
@@ -77,22 +81,40 @@ class AssetStore(private val context: Context) {
         get() = File(context.cacheDir, "leonpin_assets").apply { mkdirs() }
 
     private val assets = ConcurrentHashMap<String, LoadedAsset>()
-    private val thumbnails = ConcurrentHashMap<String, Bitmap>()
+    private val thumbnails: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(THUMBNAIL_CACHE_BUDGET_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
 
     private val ramCache: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(computeCacheBudgetKb()) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
-    fun getFrameBitmap(assetId: String, frameIndex: Int): Bitmap? {
+    private val prefetchExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "leonpin-asset-prefetch").apply { isDaemon = true }
+    }
+    private val pendingPrefetches: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun getFrameBitmap(assetId: String, frameIndex: Int, allowDiskRead: Boolean = true): Bitmap? {
         val asset = assets[assetId] ?: return null
         if (asset.frameCount <= 0) return null
         val normalizedIndex = AssetStoreMath.wrapFrameIndex(frameIndex, asset.frameCount)
         val key = frameKey(assetId, normalizedIndex)
 
         ramCache.get(key)?.let { cached ->
-            if (!cached.isRecycled) return cached
+            if (!cached.isRecycled) {
+                if (!allowDiskRead && asset.frameCount > 1) {
+                    schedulePrefetchFrames(assetId, normalizedIndex, asset.frameCount, includeCurrent = false)
+                }
+                return cached
+            }
             ramCache.remove(key)
+        }
+
+        if (!allowDiskRead) {
+            schedulePrefetchFrames(assetId, normalizedIndex, asset.frameCount, includeCurrent = true)
+            return findFallbackFrameInMemory(assetId, normalizedIndex, asset.frameCount)
         }
 
         val file = frameFile(assetId, normalizedIndex)
@@ -106,14 +128,74 @@ class AssetStore(private val context: Context) {
         return decoded
     }
 
+    private fun schedulePrefetchFrames(
+        assetId: String,
+        normalizedIndex: Int,
+        frameCount: Int,
+        includeCurrent: Boolean,
+    ) {
+        if (frameCount <= 0) return
+        val maxOffset = minOf(2, frameCount - 1)
+        val startOffset = if (includeCurrent) 0 else 1
+        for (offset in startOffset..maxOffset) {
+            val targetIdx = (normalizedIndex + offset) % frameCount
+            val key = frameKey(assetId, targetIdx)
+            val cached = ramCache.get(key)
+            if (cached != null && !cached.isRecycled) continue
+            if (!pendingPrefetches.add(key)) continue
+            val submitted = runCatching {
+                prefetchExecutor.execute {
+                    try {
+                        if (!assets.containsKey(assetId)) return@execute
+                        val existing = ramCache.get(key)
+                        if (existing != null && !existing.isRecycled) return@execute
+                        val file = frameFile(assetId, targetIdx)
+                        if (!file.exists()) return@execute
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@execute
+                        if (assets.containsKey(assetId)) {
+                            ramCache.put(key, decoded)
+                        }
+                    } catch (_: Throwable) {
+                        // Ignore transient decode failure during async prefetch.
+                    } finally {
+                        pendingPrefetches.remove(key)
+                    }
+                }
+            }.isSuccess
+            if (!submitted) {
+                pendingPrefetches.remove(key)
+            }
+        }
+    }
+
+    private fun findFallbackFrameInMemory(
+        assetId: String,
+        normalizedIndex: Int,
+        frameCount: Int,
+    ): Bitmap? {
+        if (frameCount > 1) {
+            val prevIdx = (normalizedIndex - 1 + frameCount) % frameCount
+            ramCache.get(frameKey(assetId, prevIdx))?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        ramCache.get(frameKey(assetId, 0))?.takeIf { !it.isRecycled }?.let { return it }
+        for (i in 0 until frameCount) {
+            if (i == normalizedIndex) continue
+            ramCache.get(frameKey(assetId, i))?.takeIf { !it.isRecycled }?.let { return it }
+        }
+        return thumbnails.get(assetId)?.takeIf { !it.isRecycled }
+    }
+
     fun getThumbnail(assetId: String): Bitmap? {
-        thumbnails[assetId]?.let { existing ->
+        thumbnails.get(assetId)?.let { existing ->
             if (!existing.isRecycled) return existing
             thumbnails.remove(assetId)
         }
         val first = getFrameBitmap(assetId, 0) ?: return null
         val thumb = createThumbnail(first)
-        thumbnails[assetId] = thumb
+        thumbnails.put(assetId, thumb)
         return thumb
     }
 
@@ -228,7 +310,7 @@ class AssetStore(private val context: Context) {
         val safeCropped = ensureSoftwareArgb8888(croppedResult)
         writeFrameToDisk(assetId, 0, safeCropped, useLossless = true)
         ramCache.put(frameKey(assetId, 0), safeCropped)
-        thumbnails[assetId] = createThumbnail(safeCropped)
+        thumbnails.put(assetId, createThumbnail(safeCropped))
         val updated = existing.copy(width = safeCropped.width, height = safeCropped.height)
         assets[assetId] = updated
         return updated
@@ -243,7 +325,7 @@ class AssetStore(private val context: Context) {
         val safeBitmap = ensureSoftwareArgb8888(bitmap)
         writeFrameToDisk(assetId, 0, safeBitmap, useLossless = isCutout)
         ramCache.put(frameKey(assetId, 0), safeBitmap)
-        thumbnails[assetId] = createThumbnail(safeBitmap)
+        thumbnails.put(assetId, createThumbnail(safeBitmap))
 
         val asset = LoadedAsset(
             id = assetId,
@@ -346,7 +428,7 @@ class AssetStore(private val context: Context) {
             writeFrameToDisk(assetId, index, safe, useLossless = false)
             ramCache.put(frameKey(assetId, index), safe)
         }
-        thumbnails[assetId] = createThumbnail(first)
+        thumbnails.put(assetId, createThumbnail(first))
 
         val updated = existing.copy(
             frameCount = croppedFrames.size,
@@ -376,7 +458,7 @@ class AssetStore(private val context: Context) {
             writeFrameToDisk(assetId, index, safe, useLossless = false)
             ramCache.put(frameKey(assetId, index), safe)
         }
-        thumbnails[assetId] = createThumbnail(first)
+        thumbnails.put(assetId, createThumbnail(first))
 
         val asset = LoadedAsset(
             id = assetId,
@@ -391,9 +473,109 @@ class AssetStore(private val context: Context) {
         return asset
     }
 
+    fun pruneUnusedAssets(activeAssetIds: Set<String>) {
+        val staleIds = assets.keys.filter { it !in activeAssetIds }
+        for (id in staleIds) {
+            val removed = assets.remove(id)
+            thumbnails.remove(id)
+            val count = removed?.frameCount ?: 0
+            for (i in 0 until count) {
+                ramCache.remove(frameKey(id, i))
+            }
+            val prefix = "$id#"
+            pendingPrefetches.removeIf { it.startsWith(prefix) }
+            runCatching { assetDir(id).deleteRecursively() }
+        }
+        if (staleIds.isNotEmpty()) {
+            val staleSet = staleIds.toHashSet()
+            for (key in ramCache.snapshot().keys) {
+                val sep = key.lastIndexOf('#')
+                if (sep > 0 && key.substring(0, sep) in staleSet) {
+                    ramCache.remove(key)
+                }
+            }
+        }
+        val root = File(context.cacheDir, "leonpin_assets")
+        if (root.exists()) {
+            val keepDirNames = HashSet<String>(activeAssetIds.size + assets.size)
+            for (id in activeAssetIds) keepDirNames.add(AssetStoreMath.sanitizeId(id))
+            for (id in assets.keys) keepDirNames.add(AssetStoreMath.sanitizeId(id))
+            root.listFiles()?.forEach { child ->
+                if (child.name !in keepDirNames) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    fun exportMetadataJson(): String {
+        val arr = JSONArray()
+        for (asset in assets.values) {
+            val obj = JSONObject()
+            obj.put("id", asset.id)
+            obj.put("isDynamic", asset.isDynamic)
+            obj.put("isCutout", asset.isCutout)
+            obj.put("frameCount", asset.frameCount)
+            obj.put("width", asset.width)
+            obj.put("height", asset.height)
+            asset.exif?.let { exif ->
+                val exifObj = JSONObject()
+                if (exif.coordinates != null) exifObj.put("coordinates", exif.coordinates)
+                if (exif.dateTime != null) exifObj.put("dateTime", exif.dateTime)
+                if (exif.focalLength != null) exifObj.put("focalLength", exif.focalLength)
+                obj.put("exif", exifObj)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    fun restoreMetadataJson(json: String): Int {
+        if (json.isBlank()) return 0
+        return runCatching {
+            val arr = JSONArray(json)
+            var restored = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                val frameCount = obj.optInt("frameCount", 1).coerceAtLeast(1)
+                val width = obj.optInt("width", 0)
+                val height = obj.optInt("height", 0)
+                if (width <= 0 || height <= 0) continue
+                if (!frameFile(id, 0).exists()) continue
+
+                val isDynamic = obj.optBoolean("isDynamic", frameCount > 1)
+                val isCutout = obj.optBoolean("isCutout", false)
+                val exif = obj.optJSONObject("exif")?.let { e ->
+                    val coords = if (e.isNull("coordinates")) null else e.optString("coordinates", "").takeIf { it.isNotEmpty() }
+                    val dt = if (e.isNull("dateTime")) null else e.optString("dateTime", "").takeIf { it.isNotEmpty() }
+                    val fl = if (e.isNull("focalLength")) null else e.optString("focalLength", "").takeIf { it.isNotEmpty() }
+                    if (coords != null || dt != null || fl != null) {
+                        ExifInfo(coordinates = coords, dateTime = dt, focalLength = fl)
+                    } else {
+                        null
+                    }
+                }
+                assets[id] = LoadedAsset(
+                    id = id,
+                    isDynamic = isDynamic,
+                    isCutout = isCutout,
+                    frameCount = frameCount,
+                    width = width,
+                    height = height,
+                    exif = exif,
+                )
+                restored++
+            }
+            restored
+        }.getOrDefault(0)
+    }
+
     fun clearAll() {
+        pendingPrefetches.clear()
         ramCache.evictAll()
-        thumbnails.clear()
+        thumbnails.evictAll()
         assets.clear()
         val root = File(context.cacheDir, "leonpin_assets")
         if (root.exists()) {
@@ -473,6 +655,7 @@ class AssetStore(private val context: Context) {
 
     companion object {
         private const val THUMBNAIL_MAX_DIM = 240
+        private const val THUMBNAIL_CACHE_BUDGET_KB = 16 * 1024
         private const val REFINE_SRC_FILE = "refine_src.img"
         private const val REFINE_AUTO_MASK_FILE = "refine_auto_mask.img"
         private const val REFINE_CURRENT_MASK_FILE = "refine_mask.img"
