@@ -21,9 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -59,6 +57,7 @@ import com.leonpin.app.ui.components.StickerSubEditor
 import com.leonpin.app.ui.components.SubjectRefineScreen
 import com.leonpin.app.ui.components.TextSubEditor
 import com.leonpin.app.ui.components.ToastBanner
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.app.ui.theme.LeonPinLogo
 import com.leonpin.core.layout.MAX_BATCH_SLOTS
@@ -442,7 +441,7 @@ private fun EditorTopBar(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        imageVector = LeonIcons.Undo,
                         contentDescription = "撤销",
                         tint = if (canUndo) LeonPinColors.Ink else LeonPinColors.InkSecondary.copy(alpha = 0.35f),
                         modifier = Modifier.size(18.dp),
@@ -470,7 +469,7 @@ private fun EditorTopBar(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                imageVector = if (isPlaying) LeonIcons.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (isPlaying) "暂停预览" else "播放预览",
                                 tint = LeonPinColors.Primary,
                                 modifier = Modifier.size(18.dp),

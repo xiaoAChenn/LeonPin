@@ -24,11 +24,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -64,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leonpin.app.media.AssetStore
 import com.leonpin.app.render.CanvasCompositor
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.layout.DividerHandle
 import com.leonpin.core.layout.SplitTreeLayout
@@ -500,7 +498,7 @@ fun CanvasStage(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 SlotMiniAction(
-                                    icon = Icons.Rounded.PhotoLibrary,
+                                    icon = LeonIcons.PhotoLibrary,
                                     label = "换图",
                                     onClick = { onReplaceSlot(slot.slotId) },
                                 )
@@ -510,7 +508,7 @@ fun CanvasStage(
                                     onClick = { onResetSlotCrop(slot.slotId) },
                                 )
                                 SlotMiniAction(
-                                    icon = Icons.Rounded.DeleteOutline,
+                                    icon = LeonIcons.DeleteOutline,
                                     label = "清空",
                                     tint = LeonPinColors.Danger,
                                     onClick = { onClearSlot(slot.slotId) },
@@ -538,7 +536,7 @@ fun CanvasStage(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
+                                imageVector = LeonIcons.DeleteOutline,
                                 contentDescription = "删除照片",
                                 tint = Color.White,
                                 modifier = Modifier.size(16.dp),
@@ -605,7 +603,7 @@ fun CanvasStage(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    imageVector = LeonIcons.AutoAwesome,
                                     contentDescription = "原位抠主体",
                                     tint = Color(0xFFC5E5CF),
                                     modifier = Modifier.size(14.dp),

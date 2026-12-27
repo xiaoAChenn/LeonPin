@@ -2,7 +2,7 @@ package com.leonpin.core.model
 
 import com.leonpin.core.layout.SplitTreeLayout
 
-const val MAX_DYNAMIC_LAYERS = 3
+const val MAX_DYNAMIC_LAYERS = 4
 const val MAX_DYNAMIC_DURATION_MS = 3000L
 const val TARGET_DYNAMIC_FPS = 12
 

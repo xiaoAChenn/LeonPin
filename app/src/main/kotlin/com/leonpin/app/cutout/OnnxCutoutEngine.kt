@@ -57,19 +57,6 @@ class OnnxCutoutEngine(private val context: Context) {
         )
     }
 
-    suspend fun cutoutFrames(
-        frames: List<Bitmap>,
-        onProgress: (Int, Int) -> Unit = { _, _ -> },
-    ): List<Bitmap> {
-        if (frames.isEmpty()) return emptyList()
-        if (frames.size == 1) {
-            val single = cutoutBitmap(frames.first())
-            onProgress(1, 1)
-            return listOf(single)
-        }
-        return cutoutFramesWithMasks(frames, onProgress).croppedFrames
-    }
-
     suspend fun cutoutFramesWithMasks(
         frames: List<Bitmap>,
         onProgress: (Int, Int) -> Unit = { _, _ -> },
@@ -288,60 +275,6 @@ class OnnxCutoutEngine(private val context: Context) {
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun runMaskOnWorkingBitmap(working: Bitmap): Pair<Bitmap, CropBounds?> {
-        val rawMask = runOnnxInference(working)
-        val normMask = rawMask?.let { CutoutMath.normalizeMask(it) }
-        val w = working.width
-        val h = working.height
-
-        if (normMask == null || normMask.size < MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) {
-            return createCenterEllipseFallback(working)
-        }
-
-        // Build 320x320 feathered alpha bitmap and bilinearly upscale to working dimensions.
-        val maskPixels320 = IntArray(MODEL_INPUT_SIZE * MODEL_INPUT_SIZE) { idx ->
-            val a = CutoutMath.featherAlpha(normMask[idx])
-            (a shl 24) or 0x00FFFFFF
-        }
-        val mask320 = Bitmap.createBitmap(
-            maskPixels320,
-            MODEL_INPUT_SIZE,
-            MODEL_INPUT_SIZE,
-            Bitmap.Config.ARGB_8888,
-        )
-        val upscaledMask = if (w == MODEL_INPUT_SIZE && h == MODEL_INPUT_SIZE) {
-            mask320
-        } else {
-            Bitmap.createScaledBitmap(mask320, w, h, true).also {
-                mask320.recycle()
-            }
-        }
-
-        val srcPixels = IntArray(w * h)
-        val maskPixels = IntArray(w * h)
-        working.getPixels(srcPixels, 0, w, 0, 0, w, h)
-        upscaledMask.getPixels(maskPixels, 0, w, 0, 0, w, h)
-        upscaledMask.recycle()
-
-        val outPixels = IntArray(w * h)
-        for (i in outPixels.indices) {
-            val maskAlpha = (maskPixels[i] ushr 24) and 0xFF
-            val srcAlpha = (srcPixels[i] ushr 24) and 0xFF
-            val combinedAlpha = (srcAlpha * maskAlpha) / 255
-            outPixels[i] = (combinedAlpha shl 24) or (srcPixels[i] and 0x00FFFFFF)
-        }
-
-        val bounds = CutoutMath.computeForegroundBounds(outPixels, w, h)
-        if (bounds == null) {
-            // Mask was empty or negligible; avoid producing a blank invisible sticker.
-            return createCenterEllipseFallback(working)
-        }
-
-        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        result.setPixels(outPixels, 0, w, 0, 0, w, h)
-        return result to bounds
-    }
-
     private fun runOnnxInference(working: Bitmap): FloatArray? {
         val runtime = ensureSession() ?: return null
         val (ortEnv, ortSession, firstInput) = runtime
@@ -380,45 +313,6 @@ class OnnxCutoutEngine(private val context: Context) {
                 null
             }
         }
-    }
-
-    private fun createCenterEllipseFallback(working: Bitmap): Pair<Bitmap, CropBounds> {
-        val w = working.width
-        val h = working.height
-        val srcPixels = IntArray(w * h)
-        working.getPixels(srcPixels, 0, w, 0, 0, w, h)
-        val outPixels = IntArray(w * h)
-
-        val cx = w * 0.5f
-        val cy = h * 0.5f
-        val rx = (w * 0.44f).coerceAtLeast(1f)
-        val ry = (h * 0.44f).coerceAtLeast(1f)
-
-        for (y in 0 until h) {
-            val dy = (y - cy) / ry
-            val row = y * w
-            for (x in 0 until w) {
-                val dx = (x - cx) / rx
-                val dist = hypot(dx, dy)
-                val alphaFactor = when {
-                    dist <= 0.88f -> 1f
-                    dist >= 1.0f -> 0f
-                    else -> {
-                        val t = (1f - dist) / 0.12f
-                        t * t * (3f - 2f * t)
-                    }
-                }
-                val pixel = srcPixels[row + x]
-                val a = (((pixel ushr 24) and 0xFF) * alphaFactor).toInt().coerceIn(0, 255)
-                outPixels[row + x] = (a shl 24) or (pixel and 0x00FFFFFF)
-            }
-        }
-
-        val fallbackBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        fallbackBitmap.setPixels(outPixels, 0, w, 0, 0, w, h)
-        val bounds = CutoutMath.computeForegroundBounds(outPixels, w, h)
-            ?: CropBounds(0, 0, w, h)
-        return fallbackBitmap to bounds
     }
 
     private fun prepareWorkingBitmap(source: Bitmap, maxDim: Int): Bitmap {

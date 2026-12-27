@@ -26,13 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Gif
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material.icons.rounded.SlowMotionVideo
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +50,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.leonpin.app.export.ExportFormat
 import com.leonpin.app.ui.ExportUiState
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
 import com.leonpin.core.model.PhotoCardStyle
@@ -128,28 +123,28 @@ fun ExportSheetDialog(
                 when (exportState) {
                     is ExportUiState.Idle -> {
                         ExportOptionRow(
-                            icon = Icons.Rounded.Image,
+                            icon = LeonIcons.Image,
                             title = "高清照片 JPG",
                             subtitle = "长边 2160px · 体积小，适合发小红书/朋友圈",
                             recommended = !hasAnimation,
                             onClick = { onSelectFormat(ExportFormat.IMAGE_JPG) },
                         )
                         ExportOptionRow(
-                            icon = Icons.Rounded.PhotoCamera,
+                            icon = LeonIcons.PhotoCamera,
                             title = "无损原图 PNG",
                             subtitle = "长边 2160px · 无压缩细节更清晰",
                             recommended = false,
                             onClick = { onSelectFormat(ExportFormat.IMAGE_PNG) },
                         )
                         ExportOptionRow(
-                            icon = Icons.Rounded.Movie,
+                            icon = LeonIcons.Movie,
                             title = "高清实况视频 MP4",
                             subtitle = "720p · 12fps 流畅循环实况视频",
                             recommended = hasAnimation,
                             onClick = { onSelectFormat(ExportFormat.VIDEO_MP4) },
                         )
                         ExportOptionRow(
-                            icon = Icons.Rounded.Gif,
+                            icon = LeonIcons.Gif,
                             title = "动态图 GIF",
                             subtitle = "480px · 离线编码无限循环动图",
                             recommended = false,
@@ -242,7 +237,7 @@ fun ExportSheetDialog(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
+                                imageVector = LeonIcons.ErrorOutline,
                                 contentDescription = "导出失败",
                                 tint = LeonPinColors.Danger,
                                 modifier = Modifier.size(30.dp),
@@ -371,7 +366,7 @@ fun MotionChoiceDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SlowMotionVideo,
+                        imageVector = LeonIcons.SlowMotionVideo,
                         contentDescription = null,
                         tint = LeonPinColors.Primary,
                         modifier = Modifier.size(22.dp),

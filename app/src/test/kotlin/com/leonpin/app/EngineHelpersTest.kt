@@ -5,14 +5,18 @@ import com.leonpin.app.cutout.CutoutMath
 import com.leonpin.app.export.ExportDimensions
 import com.leonpin.app.media.AssetStoreMath
 import com.leonpin.app.media.ExifFormatter
+import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicReference
 
 class EngineHelpersTest {
 
@@ -140,5 +144,29 @@ class EngineHelpersTest {
             ),
         )
         assertEquals(36, ExportDimensions.animationFrameCount(doc))
+    }
+
+    @Test
+    fun canvasCompositor_isolatesRenderScratchPerThread() {
+        val compositor = CanvasCompositor()
+        val mainScratch = compositor.scratchForCurrentThread()
+        assertSame(mainScratch, compositor.scratchForCurrentThread())
+
+        val workerScratch = AtomicReference<CanvasCompositor.RenderScratch>()
+        val worker = Thread {
+            val s1 = compositor.scratchForCurrentThread()
+            val s2 = compositor.scratchForCurrentThread()
+            assertSame(s1, s2)
+            workerScratch.set(s1)
+        }
+        worker.start()
+        worker.join()
+
+        val other = workerScratch.get()
+        assertNotNull(other)
+        assertNotSame(mainScratch, other)
+        assertNotSame(mainScratch.bitmapPaint, other.bitmapPaint)
+        assertNotSame(mainScratch.solidPaint, other.solidPaint)
+        assertNotSame(mainScratch.strokePaint, other.strokePaint)
     }
 }

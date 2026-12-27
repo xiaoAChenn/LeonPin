@@ -92,14 +92,14 @@ class BatchSlotPlannerTest {
     }
 
     @Test
-    fun `dynamic quota caps at 3 and reports downgraded items cleanly`() {
+    fun `dynamic quota caps at 4 and reports downgraded items cleanly`() {
         val result = BatchSlotPlanner.allocateDynamicQuota(
-            isDynamicCandidates = listOf(true, false, true, true, true),
+            isDynamicCandidates = listOf(true, false, true, true, true, true),
             keepLiveEnabled = true,
             existingDynamicCount = 1,
             replacingDynamicCount = 0,
         )
-        assertEquals(listOf(true, false, true, false, false), result.keepDynamicFlags)
+        assertEquals(listOf(true, false, true, true, false, false), result.keepDynamicFlags)
         assertEquals(2, result.downgradedCount)
 
         val disabled = BatchSlotPlanner.allocateDynamicQuota(

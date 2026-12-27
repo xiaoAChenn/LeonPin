@@ -28,19 +28,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Brush
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Title
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -75,6 +64,7 @@ import com.leonpin.app.ui.EditorViewModel
 import com.leonpin.app.ui.MainTab
 import com.leonpin.app.ui.PendingImportTarget
 import com.leonpin.app.ui.StyleSubTab
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.layout.SplitTreeLayout
 import com.leonpin.core.layout.WallLayoutEngine
@@ -229,7 +219,7 @@ private fun CollageTabContent(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.PhotoLibrary,
+                    imageVector = LeonIcons.PhotoLibrary,
                     contentDescription = if (doc.wallMode.enabled) "自由选图" else "批量选图",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp),
@@ -260,7 +250,7 @@ private fun CollageTabContent(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Tune,
+                    imageVector = LeonIcons.Tune,
                     contentDescription = "网格调整",
                     tint = LeonPinColors.Primary,
                     modifier = Modifier.size(18.dp),
@@ -372,22 +362,22 @@ private fun CollageTabContent(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             QuickAddButton(
-                icon = Icons.Rounded.AutoAwesome,
+                icon = LeonIcons.AutoAwesome,
                 label = "抠图主体",
                 onClick = { onRequestMediaPick(PendingImportTarget.CUTOUT_STICKER) },
             )
             QuickAddButton(
-                icon = Icons.Rounded.PhotoLibrary,
+                icon = LeonIcons.PhotoLibrary,
                 label = "原片叠拼",
                 onClick = { onRequestMediaPick(PendingImportTarget.PHOTO_CARD_RAW) },
             )
             QuickAddButton(
-                icon = Icons.Rounded.MusicNote,
+                icon = LeonIcons.MusicNote,
                 label = "播放器卡片",
                 onClick = { onRequestMediaPick(PendingImportTarget.PHOTO_CARD_PLAYER) },
             )
             QuickAddButton(
-                icon = Icons.Rounded.Title,
+                icon = LeonIcons.Title,
                 label = "添加文字",
                 onClick = { state.addTextLayer() },
             )
@@ -424,20 +414,20 @@ private fun CollageTabContent(
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                 ) {
                     LayerInlineAction(
-                        icon = Icons.Rounded.ArrowDownward,
+                        icon = LeonIcons.ArrowDownward,
                         label = "下移",
                         enabled = selectedIndex > 0,
                         onClick = { state.moveLayerDown(selectedLayer.id) },
                     )
                     LayerInlineAction(
-                        icon = Icons.Rounded.ArrowUpward,
+                        icon = LeonIcons.ArrowUpward,
                         label = "上移",
                         enabled = selectedIndex in 0 until doc.layers.lastIndex,
                         onClick = { state.moveLayerUp(selectedLayer.id) },
                     )
                     if (selectedLayer is CutoutStickerLayer) {
                         LayerInlineAction(
-                            icon = Icons.Rounded.Brush,
+                            icon = LeonIcons.Brush,
                             label = "精修",
                             enabled = true,
                             onClick = { state.openCutoutRefiner(selectedLayer.id) },
@@ -450,7 +440,7 @@ private fun CollageTabContent(
                         onClick = { state.openLayerEditor(selectedLayer.id) },
                     )
                     LayerInlineAction(
-                        icon = Icons.Rounded.DeleteOutline,
+                        icon = LeonIcons.DeleteOutline,
                         label = "删除",
                         enabled = true,
                         tint = LeonPinColors.Danger,
@@ -807,7 +797,7 @@ private fun StyleTabContent(state: EditorViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
-                            imageVector = if (state.isPlayingAnimation) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            imageVector = if (state.isPlayingAnimation) LeonIcons.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = "播放切换",
                             tint = Color.White,
                             modifier = Modifier.size(16.dp),
@@ -1367,7 +1357,7 @@ private fun LayerQueueChip(
             }
         } else {
             Icon(
-                imageVector = Icons.Rounded.GridView,
+                imageVector = LeonIcons.GridView,
                 contentDescription = "图层",
                 tint = LeonPinColors.Primary,
                 modifier = Modifier.size(20.dp),

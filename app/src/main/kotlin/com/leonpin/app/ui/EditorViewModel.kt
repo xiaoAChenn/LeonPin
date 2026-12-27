@@ -236,11 +236,6 @@ class EditorViewModel(
         }
     }
 
-    fun clearToast() {
-        toastJob?.cancel()
-        toastMessage = null
-    }
-
     private fun commitDoc(newDoc: CanvasDocument) {
         if (newDoc == doc) return
         undoStack.push(newDoc)
@@ -941,22 +936,6 @@ class EditorViewModel(
         previewDoc(doc.copy(vignetteIntensity = value.coerceIn(0f, 1f)))
     }
 
-    fun setBackgroundBlurIntensityLive(value: Float) {
-        val clamped = value.coerceIn(0f, 1f)
-        val nextFilter = if (clamped > 0.01f && doc.backgroundFilter == BackgroundPhotoFilter.NONE) {
-            BackgroundPhotoFilter.BLUR
-        } else {
-            doc.backgroundFilter
-        }
-        previewDoc(
-            doc.copy(
-                backgroundBlurIntensity = clamped,
-                backgroundFilter = nextFilter,
-                backgroundFilterIntensity = clamped,
-            ),
-        )
-    }
-
     fun setBackgroundFilter(filter: BackgroundPhotoFilter) {
         val nextIntensity = if (filter == BackgroundPhotoFilter.NONE) {
             0f
@@ -1523,6 +1502,8 @@ class EditorViewModel(
     fun startExport(format: ExportFormat) {
         if (exportState is ExportUiState.Exporting) return
         exportJob?.cancel()
+        val wasPlaying = isPlayingAnimation
+        isPlayingAnimation = false
         exportState = ExportUiState.Exporting(format = format, progress = 0.02f)
         exportJob = scope.launch {
             try {
@@ -1541,6 +1522,8 @@ class EditorViewModel(
                 exportState = ExportUiState.Success(result)
             } catch (t: Throwable) {
                 exportState = ExportUiState.Error(t.message ?: "导出时发生未知错误")
+            } finally {
+                isPlayingAnimation = wasPlaying
             }
         }
     }

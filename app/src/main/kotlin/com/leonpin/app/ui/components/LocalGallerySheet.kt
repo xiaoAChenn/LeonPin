@@ -41,8 +41,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.MotionPhotosOn
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -75,6 +73,7 @@ import com.leonpin.app.media.GalleryAlbum
 import com.leonpin.app.media.GalleryMediaItem
 import com.leonpin.app.media.GallerySnapshot
 import com.leonpin.app.media.LocalGalleryRepository
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.layout.MAX_BATCH_SLOTS
 
@@ -403,7 +402,7 @@ fun LocalGallerySheet(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.MotionPhotosOn,
+                                        imageVector = LeonIcons.MotionPhotosOn,
                                         contentDescription = "保留实况",
                                         tint = if (keepLive) LeonPinColors.Primary else LeonPinColors.InkSecondary,
                                         modifier = Modifier.size(16.dp),
@@ -610,7 +609,7 @@ private fun AlbumDropdownOverlay(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    imageVector = LeonIcons.PhotoLibrary,
                                     contentDescription = null,
                                     tint = LeonPinColors.InkSecondary,
                                     modifier = Modifier.size(20.dp),
@@ -670,7 +669,7 @@ private fun GalleryPermissionPrompt(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = Icons.Rounded.PhotoLibrary,
+                    imageVector = LeonIcons.PhotoLibrary,
                     contentDescription = null,
                     tint = LeonPinColors.Primary,
                     modifier = Modifier.size(32.dp),

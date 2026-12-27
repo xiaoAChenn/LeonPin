@@ -1,6 +1,7 @@
 package com.leonpin.core.layout
 
 import com.leonpin.core.model.CanvasAspect
+import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
 import com.leonpin.core.model.WallItem
 import com.leonpin.core.model.WallLayoutType
 import com.leonpin.core.model.WallSortMode
@@ -24,7 +25,7 @@ data class WallCellRect(
 object WallLayoutEngine {
 
     const val MAX_WALL_ITEMS = 128
-    const val MAX_WALL_LIVE_ITEMS = 4
+    const val MAX_WALL_LIVE_ITEMS = MAX_DYNAMIC_LAYERS
 
     fun sortItems(
         items: List<WallItem>,

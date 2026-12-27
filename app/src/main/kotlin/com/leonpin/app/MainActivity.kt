@@ -43,7 +43,7 @@ class MainActivity : ComponentActivity() {
         galleryRepository = LocalGalleryRepository(appContext)
         cutoutEngine = OnnxCutoutEngine(appContext)
         mediaImportService = MediaImportService(appContext, assetStore, cutoutEngine)
-        compositor = CanvasCompositor(appContext)
+        compositor = CanvasCompositor()
         exporter = MediaExporter(appContext, compositor)
         editorState = EditorViewModel(
             scope = lifecycleScope,

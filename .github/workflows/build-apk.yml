@@ -1,9 +1,19 @@
-name: Build Debug APK
+name: Build Release APK
 
 on:
   push:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -44,12 +54,29 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run tests and assemble debug APK
-        run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
+      - name: Decode release keystore
+        env:
+          LEONPIN_KEYSTORE_BASE64: ${{ secrets.LEONPIN_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$LEONPIN_KEYSTORE_BASE64" ]; then
+            printf '%s' "$LEONPIN_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "${{ runner.temp }}/leonpin-release.jks"
+          fi
 
-      - name: Upload debug APK artifact
+      - name: Run tests and assemble release APK
+        env:
+          LEONPIN_KEYSTORE_PATH: ${{ runner.temp }}/leonpin-release.jks
+          LEONPIN_KEYSTORE_PASSWORD: ${{ secrets.LEONPIN_KEYSTORE_PASSWORD }}
+          LEONPIN_KEY_ALIAS: ${{ secrets.LEONPIN_KEY_ALIAS }}
+          LEONPIN_KEY_PASSWORD: ${{ secrets.LEONPIN_KEY_PASSWORD }}
+        run: ./gradlew :core:test :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Upload release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LeonPin-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: LeonPin-release-apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/leonpin-release.jks"

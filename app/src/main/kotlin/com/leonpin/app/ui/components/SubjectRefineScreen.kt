@@ -34,13 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Brush
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -80,6 +74,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.leonpin.app.cutout.OnnxCutoutEngine
 import com.leonpin.app.media.CutoutRefineData
 import com.leonpin.app.media.DynamicCutoutRefineData
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.cutout.TemporalMaskStabilizer
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
@@ -463,14 +458,14 @@ fun SubjectRefineScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             RefineActionButton(
-                                icon = Icons.Rounded.CleaningServices,
+                                icon = LeonIcons.CleaningServices,
                                 label = "擦除",
                                 active = brushMode == RefineBrushMode.ERASE,
                                 modifier = Modifier.weight(1f),
                                 onClick = { brushMode = RefineBrushMode.ERASE },
                             )
                             RefineActionButton(
-                                icon = Icons.Rounded.Brush,
+                                icon = LeonIcons.Brush,
                                 label = "恢复",
                                 active = brushMode == RefineBrushMode.RESTORE,
                                 modifier = Modifier.weight(1f),
@@ -483,7 +478,7 @@ fun SubjectRefineScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             RefineActionButton(
-                                icon = Icons.AutoMirrored.Rounded.Undo,
+                                icon = LeonIcons.Undo,
                                 label = "撤销",
                                 active = false,
                                 enabled = undoMasks.isNotEmpty(),
@@ -499,7 +494,7 @@ fun SubjectRefineScreen(
                                 },
                             )
                             RefineActionButton(
-                                icon = Icons.Rounded.AutoFixHigh,
+                                icon = LeonIcons.AutoFixHigh,
                                 label = "重置回自动",
                                 active = false,
                                 modifier = Modifier.weight(1f),
@@ -983,7 +978,7 @@ fun DynamicSubjectRefineScreen(
                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Icon(
-                                        imageVector = if (isPreviewPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        imageVector = if (isPreviewPlaying) LeonIcons.Pause else Icons.Rounded.PlayArrow,
                                         contentDescription = "预览动图",
                                         tint = Color.White,
                                         modifier = Modifier.size(15.dp),
@@ -1137,14 +1132,14 @@ fun DynamicSubjectRefineScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             RefineActionButton(
-                                icon = Icons.Rounded.CleaningServices,
+                                icon = LeonIcons.CleaningServices,
                                 label = "擦除",
                                 active = brushMode == RefineBrushMode.ERASE,
                                 modifier = Modifier.weight(1f),
                                 onClick = { brushMode = RefineBrushMode.ERASE },
                             )
                             RefineActionButton(
-                                icon = Icons.Rounded.Brush,
+                                icon = LeonIcons.Brush,
                                 label = "恢复",
                                 active = brushMode == RefineBrushMode.RESTORE,
                                 modifier = Modifier.weight(1f),
@@ -1157,7 +1152,7 @@ fun DynamicSubjectRefineScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             RefineActionButton(
-                                icon = Icons.AutoMirrored.Rounded.Undo,
+                                icon = LeonIcons.Undo,
                                 label = "撤销",
                                 active = false,
                                 enabled = undoHistory.isNotEmpty(),
@@ -1178,7 +1173,7 @@ fun DynamicSubjectRefineScreen(
                                 },
                             )
                             RefineActionButton(
-                                icon = Icons.Rounded.AutoFixHigh,
+                                icon = LeonIcons.AutoFixHigh,
                                 label = "重置回自动",
                                 active = false,
                                 enabled = keyframeDeltas.isNotEmpty(),

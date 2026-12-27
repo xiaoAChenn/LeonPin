@@ -23,13 +23,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.ViewAgenda
-import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leonpin.app.ui.EditorViewModel
+import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.CutoutStickerLayer
@@ -211,19 +208,19 @@ fun GridAdjustSubEditor(state: EditorViewModel) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             GridActionPill(
-                icon = Icons.Rounded.ViewAgenda,
+                icon = LeonIcons.ViewAgenda,
                 label = "横切",
                 modifier = Modifier.weight(1f),
                 onClick = { state.splitSelectedSlot(SplitAxis.HORIZONTAL) },
             )
             GridActionPill(
-                icon = Icons.Rounded.ViewColumn,
+                icon = LeonIcons.ViewColumn,
                 label = "竖切",
                 modifier = Modifier.weight(1f),
                 onClick = { state.splitSelectedSlot(SplitAxis.VERTICAL) },
             )
             GridActionPill(
-                icon = Icons.Rounded.DeleteOutline,
+                icon = LeonIcons.DeleteOutline,
                 label = "删除格",
                 tint = LeonPinColors.Danger,
                 modifier = Modifier.weight(1f),
@@ -1176,7 +1173,7 @@ private fun ColorSwatchRow(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Block,
+                    imageVector = LeonIcons.Block,
                     contentDescription = "无背景",
                     tint = LeonPinColors.InkSecondary,
                     modifier = Modifier.size(16.dp),

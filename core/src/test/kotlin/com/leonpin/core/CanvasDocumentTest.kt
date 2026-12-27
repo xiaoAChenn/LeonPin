@@ -1,5 +1,6 @@
 package com.leonpin.core.model
 
+import com.leonpin.core.layout.WallLayoutEngine
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -22,6 +23,7 @@ class CanvasDocumentTest {
             slotMedia = mapOf(
                 "slot_0" to SlotMedia(assetId = "a0", isDynamic = true, frameCount = 24),
                 "slot_1" to SlotMedia(assetId = "a1", isDynamic = false, frameCount = 1),
+                "slot_2" to SlotMedia(assetId = "a2", isDynamic = true, frameCount = 12),
             ),
             layers = listOf(
                 CutoutStickerLayer(id = "s1", assetId = "c1", isDynamic = true, frameCount = 30),
@@ -30,6 +32,8 @@ class CanvasDocumentTest {
             ),
         )
 
+        assertEquals(4, MAX_DYNAMIC_LAYERS)
+        assertEquals(MAX_DYNAMIC_LAYERS, WallLayoutEngine.MAX_WALL_LIVE_ITEMS)
         assertEquals(MAX_DYNAMIC_LAYERS, doc.dynamicMediaCount())
         assertFalse(doc.canAddDynamicMedia())
         assertTrue(doc.hasAnyAnimation())

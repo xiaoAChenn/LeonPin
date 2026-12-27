@@ -1,6 +1,5 @@
 package com.leonpin.app.render
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
@@ -53,16 +52,26 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-class CanvasCompositor(@Suppress("UNUSED_PARAMETER") private val context: Context) {
+class CanvasCompositor {
+
+    internal class RenderScratch {
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    }
 
     private val effectBitmapCache = object : LruCache<String, Bitmap>(16 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
-    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val scratchLocal = ThreadLocal.withInitial { RenderScratch() }
+
+    internal fun scratchForCurrentThread(): RenderScratch = scratchLocal.get()!!
+
+    private val bitmapPaint: Paint get() = scratchForCurrentThread().bitmapPaint
+    private val solidPaint: Paint get() = scratchForCurrentThread().solidPaint
+    private val strokePaint: Paint get() = scratchForCurrentThread().strokePaint
 
     fun invalidateAssetCache() {
         effectBitmapCache.evictAll()
