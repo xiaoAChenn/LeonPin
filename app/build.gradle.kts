@@ -13,7 +13,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionName = System.getenv("LEONPIN_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.4.0"
+        versionName = System.getenv("LEONPIN_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
