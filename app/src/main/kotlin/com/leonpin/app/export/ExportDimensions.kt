@@ -21,17 +21,36 @@ internal object ExportDimensions {
     }
 
     fun videoDimensions(aspect: CanvasAspect, targetWidth: Int = 720): Pair<Int, Int> {
-        val w = alignToMultiple(targetWidth, 16)
-        val rawH = (w * (aspect.ratioHeight / aspect.ratioWidth)).roundToInt()
-        val h = alignToMultiple(rawH, 16)
-        return w to h
+        val rw = aspect.ratioWidth
+        val rh = aspect.ratioHeight
+        return if (rw > rh) {
+            // Landscape video (e.g. 16:9 -> 1280x720, 3:2 -> 1088x720)
+            val h = alignToMultiple(targetWidth, 16)
+            val rawW = (h * (rw / rh)).roundToInt()
+            val w = alignToMultiple(rawW, 16)
+            w to h
+        } else {
+            val w = alignToMultiple(targetWidth, 16)
+            val rawH = (w * (rh / rw)).roundToInt()
+            val h = alignToMultiple(rawH, 16)
+            w to h
+        }
     }
 
     fun gifDimensions(aspect: CanvasAspect, targetWidth: Int = 480): Pair<Int, Int> {
-        val w = alignToMultiple(targetWidth, 2)
-        val rawH = (w * (aspect.ratioHeight / aspect.ratioWidth)).roundToInt()
-        val h = alignToMultiple(rawH, 2)
-        return w to h
+        val rw = aspect.ratioWidth
+        val rh = aspect.ratioHeight
+        return if (rw > rh) {
+            val w = alignToMultiple(maxOf(targetWidth, 640), 2)
+            val rawH = (w * (rh / rw)).roundToInt()
+            val h = alignToMultiple(rawH, 2)
+            w to h
+        } else {
+            val w = alignToMultiple(targetWidth, 2)
+            val rawH = (w * (rh / rw)).roundToInt()
+            val h = alignToMultiple(rawH, 2)
+            w to h
+        }
     }
 
     fun animationFrameCount(doc: CanvasDocument): Int {

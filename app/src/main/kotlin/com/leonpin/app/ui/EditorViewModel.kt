@@ -29,7 +29,9 @@ import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
+import com.leonpin.core.model.DiffuseMotionPreset
 import com.leonpin.core.model.ExifWatermarkConfig
+import com.leonpin.core.model.FalseColorPreset
 import com.leonpin.core.model.LayerItem
 import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
 import com.leonpin.core.model.NormalizedPoint
@@ -1144,7 +1146,67 @@ class EditorViewModel(
 
     fun setSeam(seam: SeamStyle) = commitDoc(doc.copy(seam = seam))
 
-    fun setBackground(background: PaperBackground) = commitDoc(doc.copy(background = background))
+    fun setBackground(background: PaperBackground) {
+        commitDoc(doc.copy(background = background, diffuseMotion = DiffuseMotionPreset.NONE))
+    }
+
+    fun setDiffuseMotion(preset: DiffuseMotionPreset) {
+        val wasAnimated = doc.hasAnyAnimation()
+        commitDoc(doc.copy(diffuseMotion = preset))
+        if (preset != DiffuseMotionPreset.NONE && !wasAnimated) {
+            isPlayingAnimation = true
+            currentFrame = 0
+        }
+    }
+
+    fun setBackgroundFalseColor(preset: FalseColorPreset) {
+        val nextIntensity = if (doc.backgroundFilterIntensity <= 0.05f) 0.85f else doc.backgroundFilterIntensity
+        commitDoc(
+            doc.copy(
+                backgroundFilter = BackgroundPhotoFilter.FALSE_COLOR,
+                backgroundFilterIntensity = nextIntensity,
+                backgroundFalseColor = preset,
+            ),
+        )
+    }
+
+    fun setSlotCoverFrameLive(slotId: String, frameIndex: Int) {
+        val current = doc.slotMedia[slotId] ?: return
+        if (!current.isDynamic || current.frameCount <= 1) return
+        val clamped = frameIndex.coerceIn(0, current.frameCount - 1)
+        if (isPlayingAnimation) {
+            isPlayingAnimation = false
+        }
+        currentFrame = 0
+        if (current.coverFrameIndex == clamped) return
+        val nextMap = LinkedHashMap(doc.slotMedia)
+        nextMap[slotId] = current.copy(coverFrameIndex = clamped)
+        previewDoc(doc.copy(slotMedia = nextMap))
+    }
+
+    fun commitSlotCoverFrame() {
+        commitDoc(doc)
+    }
+
+    fun setLayerCoverFrameLive(layerId: String, frameIndex: Int) {
+        if (isPlayingAnimation) {
+            isPlayingAnimation = false
+        }
+        currentFrame = 0
+        updateLayerLive(layerId) { layer ->
+            when (layer) {
+                is CutoutStickerLayer -> {
+                    val maxIdx = (layer.frameCount - 1).coerceAtLeast(0)
+                    layer.copy(coverFrameIndex = frameIndex.coerceIn(0, maxIdx))
+                }
+                is PhotoCardLayer -> {
+                    val maxIdx = (layer.frameCount - 1).coerceAtLeast(0)
+                    layer.copy(coverFrameIndex = frameIndex.coerceIn(0, maxIdx))
+                }
+                else -> layer
+            }
+        }
+    }
 
     fun setVignetteIntensityLive(value: Float) {
         previewDoc(doc.copy(vignetteIntensity = value.coerceIn(0f, 1f)))

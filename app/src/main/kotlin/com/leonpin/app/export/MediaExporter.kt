@@ -18,7 +18,9 @@ import com.leonpin.app.media.AssetStore
 import com.leonpin.app.render.CanvasCompositor
 import com.leonpin.core.export.GifEncoder
 import com.leonpin.core.model.CanvasDocument
+import com.leonpin.core.model.PaperBackground
 import com.leonpin.core.model.TARGET_DYNAMIC_FPS
+import com.leonpin.core.render.NineGridSlicer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -32,6 +34,7 @@ import java.util.Locale
 enum class ExportFormat(val label: String) {
     IMAGE_JPG("高清照片 (JPG)"),
     IMAGE_PNG("无损原图 (PNG)"),
+    GRID_NINE_JPG("九宫格切图 (9张 JPG)"),
     VIDEO_MP4("高清实况视频 (MP4)"),
     ANIMATED_GIF("动态图 (GIF)"),
 }
@@ -56,6 +59,7 @@ class MediaExporter(
         when (format) {
             ExportFormat.IMAGE_JPG -> exportStillImage(doc, assetStore, format, isPng = false, onProgress = onProgress)
             ExportFormat.IMAGE_PNG -> exportStillImage(doc, assetStore, format, isPng = true, onProgress = onProgress)
+            ExportFormat.GRID_NINE_JPG -> exportNineGridJpg(doc, assetStore, onProgress)
             ExportFormat.VIDEO_MP4 -> exportMp4Video(doc, assetStore, onProgress)
             ExportFormat.ANIMATED_GIF -> exportAnimatedGif(doc, assetStore, onProgress)
         }
@@ -70,6 +74,7 @@ class MediaExporter(
     ): ExportResult {
         onProgress(0.10f)
         val (w, h) = ExportDimensions.stillDimensions(doc.aspect, longEdge = 2160)
+        val preserveTransparency = isPng && doc.background == PaperBackground.TRANSPARENT
         val bitmap = compositor.renderToBitmap(
             width = w,
             height = h,
@@ -78,6 +83,7 @@ class MediaExporter(
             frameIndex = 0,
             totalFrames = 1,
             isExport = true,
+            preserveTransparency = preserveTransparency,
         )
         onProgress(0.65f)
 
@@ -103,6 +109,69 @@ class MediaExporter(
             ExportResult(uri = uri, displayName = displayName, format = format)
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    private fun exportNineGridJpg(
+        doc: CanvasDocument,
+        assetStore: AssetStore,
+        onProgress: (Float) -> Unit,
+    ): ExportResult {
+        onProgress(0.08f)
+        val (w, h) = ExportDimensions.stillDimensions(doc.aspect, longEdge = 2160)
+        val full = compositor.renderToBitmap(
+            width = w,
+            height = h,
+            doc = doc,
+            assetStore = assetStore,
+            frameIndex = 0,
+            totalFrames = 1,
+            isExport = true,
+            preserveTransparency = false,
+        )
+        onProgress(0.32f)
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val slices = NineGridSlicer.computeSlices(full.width, full.height, gridSize = 3)
+        val writeOrder = NineGridSlicer.writeOrderDescending(slices.size)
+        // Base timestamp 10s earlier so incrementing by 1s per tile stays <= now while putting #1 newest.
+        val baseTimeMs = System.currentTimeMillis() - 10_000L
+        var firstTileUri: Uri? = null
+
+        return try {
+            for ((step, sliceIndex) in writeOrder.withIndex()) {
+                val rect = slices[sliceIndex]
+                val tile = Bitmap.createBitmap(full, rect.left, rect.top, rect.width, rect.height)
+                val displayName = "LeonPin_${stamp}_grid_${sliceIndex + 1}.jpg"
+                val tileTimestampMs = baseTimeMs + step * 1_000L
+                val uri = try {
+                    writeToMediaStore(
+                        collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        relativeDir = "${Environment.DIRECTORY_PICTURES}/LeonPin",
+                        fallbackDirType = Environment.DIRECTORY_PICTURES,
+                        displayName = displayName,
+                        mimeType = "image/jpeg",
+                        timestampMs = tileTimestampMs,
+                    ) { out ->
+                        if (!tile.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
+                            throw IllegalStateException("九宫格第 ${sliceIndex + 1} 张编码失败")
+                        }
+                    }
+                } finally {
+                    tile.recycle()
+                }
+                if (sliceIndex == 0) {
+                    firstTileUri = uri
+                }
+                onProgress(0.32f + 0.68f * (step + 1).toFloat() / writeOrder.size.toFloat())
+            }
+            ExportResult(
+                uri = firstTileUri ?: throw IllegalStateException("九宫格导出失败"),
+                displayName = "LeonPin_${stamp}_grid_1~9.jpg (共9张)",
+                format = ExportFormat.GRID_NINE_JPG,
+            )
+        } finally {
+            full.recycle()
         }
     }
 
@@ -301,15 +370,22 @@ class MediaExporter(
         fallbackDirType: String,
         displayName: String,
         mimeType: String,
+        timestampMs: Long? = null,
         writer: (OutputStream) -> Unit,
     ): Uri {
         val resolver = context.contentResolver
+        val tsSec = timestampMs?.let { it / 1000L }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
+                if (timestampMs != null && tsSec != null) {
+                    put(MediaStore.Images.Media.DATE_TAKEN, timestampMs)
+                    put(MediaStore.MediaColumns.DATE_ADDED, tsSec)
+                    put(MediaStore.MediaColumns.DATE_MODIFIED, tsSec)
+                }
             }
             val uri = resolver.insert(collection, values)
                 ?: throw IllegalStateException("无法创建相册保存路径")
@@ -320,6 +396,10 @@ class MediaExporter(
 
                 val publishValues = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    if (timestampMs != null && tsSec != null) {
+                        put(MediaStore.Images.Media.DATE_TAKEN, timestampMs)
+                        put(MediaStore.MediaColumns.DATE_MODIFIED, tsSec)
+                    }
                 }
                 resolver.update(uri, publishValues, null, null)
                 return uri
@@ -332,6 +412,11 @@ class MediaExporter(
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                if (timestampMs != null && tsSec != null) {
+                    put(MediaStore.Images.Media.DATE_TAKEN, timestampMs)
+                    put(MediaStore.MediaColumns.DATE_ADDED, tsSec)
+                    put(MediaStore.MediaColumns.DATE_MODIFIED, tsSec)
+                }
             }
             val inserted = runCatching { resolver.insert(collection, values) }.getOrNull()
             if (inserted != null) {

@@ -73,6 +73,8 @@ import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.app.ui.theme.LeonPinLogo
 import com.leonpin.core.layout.MAX_BATCH_SLOTS
 import com.leonpin.core.layout.WallLayoutEngine
+import com.leonpin.core.model.DiffuseMotionPreset
+import com.leonpin.core.model.PaperBackground
 
 private data class GalleryPickerRequest(
     val target: PendingImportTarget,
@@ -295,6 +297,8 @@ fun EditorScreen(
         when (state.activeSubEditor) {
             SubEditorMode.EXPORT -> ExportSheetDialog(
                 hasAnimation = state.doc.hasAnyAnimation(),
+                isTransparentBackground = state.doc.background == PaperBackground.TRANSPARENT &&
+                    state.doc.diffuseMotion == DiffuseMotionPreset.NONE,
                 exportState = state.exportState,
                 onSelectFormat = { format -> state.startExport(format) },
                 onDismiss = { state.dismissExportSheet() },

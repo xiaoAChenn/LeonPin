@@ -54,6 +54,7 @@ import com.leonpin.app.ui.theme.LeonIcons
 import com.leonpin.app.ui.theme.LeonPinColors
 import com.leonpin.core.model.AsciiStyle
 import com.leonpin.core.model.CutoutStickerLayer
+import com.leonpin.core.model.FalseColorPreset
 import com.leonpin.core.model.PhotoCardLayer
 import com.leonpin.core.model.PhotoCardStyle
 import com.leonpin.core.model.PhotoFillLayout
@@ -775,6 +776,18 @@ fun StickerSubEditor(
                 }
             }
 
+            if (layer.isDynamic && layer.frameCount > 1) {
+                CompactSliderRow(
+                    label = "封面帧",
+                    valueText = "${layer.coverFrameIndex + 1}/${layer.frameCount}",
+                    value = layer.coverFrameIndex.coerceIn(0, layer.frameCount - 1).toFloat(),
+                    valueRange = 0f..(layer.frameCount - 1).toFloat(),
+                    onValueChange = { v ->
+                        state.setLayerCoverFrameLive(layer.id, v.roundToInt())
+                    },
+                )
+            }
+
             when (activeTab) {
                 StickerEditorTab.BORDER -> {
                     val curBorderStyle = layer.effectiveBorderStyle()
@@ -932,9 +945,39 @@ fun StickerSubEditor(
                                 }
                             },
                         )
+                    } else if (layer.effect == StickerEffectType.FALSE_COLOR) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FalseColorPreset.entries.forEach { preset ->
+                                PillOption(
+                                    label = preset.label,
+                                    selected = layer.falseColorPreset == preset,
+                                    onClick = {
+                                        state.updateLayerLive(layer.id) {
+                                            (it as CutoutStickerLayer).copy(falseColorPreset = preset)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        CompactSliderRow(
+                            label = "伪彩强度",
+                            valueText = "${(layer.effectIntensity * 100f).roundToInt()}%",
+                            value = layer.effectIntensity,
+                            valueRange = 0.1f..1.0f,
+                            onValueChange = { v ->
+                                state.updateLayerLive(layer.id) {
+                                    (it as CutoutStickerLayer).copy(effectIntensity = v)
+                                }
+                            },
+                        )
                     } else if (layer.effect != StickerEffectType.NONE) {
                         CompactSliderRow(
-                            label = "特效强度",
+                            label = if (layer.effect == StickerEffectType.PIXEL_STRETCH) "拉伸长度" else "特效强度",
                             valueText = "${(layer.effectIntensity * 100f).roundToInt()}%",
                             value = layer.effectIntensity,
                             valueRange = 0.1f..1.0f,
@@ -945,10 +988,11 @@ fun StickerSubEditor(
                             },
                         )
                         if (layer.effect == StickerEffectType.AFTERIMAGE_SOFT ||
-                            layer.effect == StickerEffectType.AFTERIMAGE_STREAK
+                            layer.effect == StickerEffectType.AFTERIMAGE_STREAK ||
+                            layer.effect == StickerEffectType.PIXEL_STRETCH
                         ) {
                             CompactSliderRow(
-                                label = "拖影角度",
+                                label = if (layer.effect == StickerEffectType.PIXEL_STRETCH) "拉伸角度" else "拖影角度",
                                 valueText = "${layer.effectAngleDeg.roundToInt()}°",
                                 value = layer.effectAngleDeg,
                                 valueRange = -180f..180f,
@@ -1023,6 +1067,18 @@ fun PhotoCardSubEditor(state: EditorViewModel) {
                         ),
                     )
                 }
+            }
+
+            if (layer.isDynamic && layer.frameCount > 1) {
+                CompactSliderRow(
+                    label = "封面帧",
+                    valueText = "${layer.coverFrameIndex + 1}/${layer.frameCount}",
+                    value = layer.coverFrameIndex.coerceIn(0, layer.frameCount - 1).toFloat(),
+                    valueRange = 0f..(layer.frameCount - 1).toFloat(),
+                    onValueChange = { v ->
+                        state.setLayerCoverFrameLive(layer.id, v.roundToInt())
+                    },
+                )
             }
 
             if (layer.style == PhotoCardStyle.NOW_PLAYING) {

@@ -71,6 +71,8 @@ import com.leonpin.core.layout.WallLayoutEngine
 import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CutoutStickerLayer
+import com.leonpin.core.model.DiffuseMotionPreset
+import com.leonpin.core.model.FalseColorPreset
 import com.leonpin.core.model.LayerItem
 import com.leonpin.core.model.MAX_DYNAMIC_LAYERS
 import com.leonpin.core.model.PaperBackground
@@ -384,6 +386,54 @@ private fun CollageTabContent(
         }
     }
 
+    // Selected dynamic slot cover-frame scrubber
+    val selectedSlotId = state.selectedSlotId
+    val selectedSlotMedia = if (!doc.wallMode.enabled && selectedSlotId != null) {
+        doc.slotMedia[selectedSlotId]
+    } else null
+    AnimatedVisibility(visible = selectedSlotMedia != null && selectedSlotMedia.isDynamic && selectedSlotMedia.frameCount > 1) {
+        if (selectedSlotId != null && selectedSlotMedia != null && selectedSlotMedia.frameCount > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LeonPinColors.Backdrop)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "封面帧",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LeonPinColors.InkSecondary,
+                    modifier = Modifier.width(42.dp),
+                )
+                Slider(
+                    value = selectedSlotMedia.coverFrameIndex.coerceIn(0, selectedSlotMedia.frameCount - 1).toFloat(),
+                    onValueChange = { v -> state.setSlotCoverFrameLive(selectedSlotId, v.roundToInt()) },
+                    onValueChangeFinished = { state.commitSlotCoverFrame() },
+                    valueRange = 0f..(selectedSlotMedia.frameCount - 1).toFloat(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = LeonPinColors.Primary,
+                        activeTrackColor = LeonPinColors.Primary,
+                        inactiveTrackColor = LeonPinColors.Border,
+                    ),
+                )
+                Text(
+                    text = "${selectedSlotMedia.coverFrameIndex + 1}/${selectedSlotMedia.frameCount}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LeonPinColors.Primary,
+                    modifier = Modifier.width(38.dp),
+                )
+            }
+        }
+    }
+
     // Selected layer inline controls (上移 / 下移 / 编辑 / 删除)
     val selectedLayer = state.selectedLayer()
     val selectedIndex = if (selectedLayer != null) doc.layers.indexOfFirst { it.id == selectedLayer.id } else -1
@@ -548,17 +598,15 @@ private fun StyleTabContent(state: EditorViewModel) {
 
     when (state.styleSubTab) {
         StyleSubTab.ASPECT -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                CanvasAspect.entries.forEach { aspect ->
+                items(CanvasAspect.entries) { aspect ->
                     val selected = doc.aspect == aspect
                     Surface(
                         modifier = Modifier
-                            .weight(1f)
+                            .width(62.dp)
                             .height(58.dp)
                             .clickable { state.setAspect(aspect) },
                         shape = RoundedCornerShape(12.dp),
@@ -573,8 +621,8 @@ private fun StyleTabContent(state: EditorViewModel) {
                             verticalArrangement = Arrangement.Center,
                         ) {
                             val ratio = aspect.ratioWidth / aspect.ratioHeight
-                            val boxH = 20.dp
-                            val boxW = (20f * ratio).coerceIn(12f, 28f).dp
+                            val boxH = if (ratio > 1.25f) (26f / ratio).coerceIn(13f, 20f).dp else 20.dp
+                            val boxW = if (ratio > 1.25f) 26.dp else (20f * ratio).coerceIn(12f, 26f).dp
                             Box(
                                 modifier = Modifier
                                     .size(width = boxW, height = boxH)
@@ -613,16 +661,78 @@ private fun StyleTabContent(state: EditorViewModel) {
         }
 
         StyleSubTab.BACKGROUND -> {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(PaperBackground.entries) { bg ->
-                    PaperBackgroundChip(
-                        bg = bg,
-                        selected = doc.background == bg,
-                        onClick = { state.setBackground(bg) },
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(PaperBackground.entries) { bg ->
+                        PaperBackgroundChip(
+                            bg = bg,
+                            selected = doc.diffuseMotion == DiffuseMotionPreset.NONE && doc.background == bg,
+                            onClick = { state.setBackground(bg) },
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "弥散动态",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = LeonPinColors.InkSecondary,
                     )
+                    DiffuseMotionPreset.entries.forEach { preset ->
+                        val selected = doc.diffuseMotion == preset
+                        val dotColor = when (preset) {
+                            DiffuseMotionPreset.NONE -> LeonPinColors.Border
+                            DiffuseMotionPreset.ICE_BLUE -> Color(0xFF4B7BFF)
+                            DiffuseMotionPreset.SUNSET_GLOW -> Color(0xFFFF6B4A)
+                            DiffuseMotionPreset.SAGE_MIST -> Color(0xFF3E8E63)
+                            DiffuseMotionPreset.LAVENDER_DREAM -> Color(0xFF9C72F5)
+                            DiffuseMotionPreset.AURORA_DARK -> Color(0xFF1F2B46)
+                        }
+                        Surface(
+                            modifier = Modifier.clickable { state.setDiffuseMotion(preset) },
+                            shape = RoundedCornerShape(50),
+                            color = if (selected) LeonPinColors.Primary else LeonPinColors.SurfacePure,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (preset != DiffuseMotionPreset.NONE) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(dotColor),
+                                    )
+                                }
+                                Text(
+                                    text = preset.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) Color.White else LeonPinColors.Ink,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -660,6 +770,38 @@ private fun StyleTabContent(state: EditorViewModel) {
                                 color = if (selected) Color.White else LeonPinColors.Ink,
                                 maxLines = 1,
                             )
+                        }
+                    }
+                }
+
+                if (activeFilter == BackgroundPhotoFilter.FALSE_COLOR) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("伪彩色带", fontSize = 11.sp, color = LeonPinColors.InkSecondary)
+                        FalseColorPreset.entries.forEach { preset ->
+                            val selected = doc.backgroundFalseColor == preset
+                            Surface(
+                                modifier = Modifier.clickable { state.setBackgroundFalseColor(preset) },
+                                shape = RoundedCornerShape(50),
+                                color = if (selected) LeonPinColors.PrimarySoft else LeonPinColors.SurfacePure,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) LeonPinColors.Primary else LeonPinColors.Border,
+                                ),
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) LeonPinColors.Primary else LeonPinColors.Ink,
+                                )
+                            }
                         }
                     }
                 }
@@ -1200,9 +1342,22 @@ private fun PaperBackgroundChip(
                     .clip(RoundedCornerShape(6.dp))
                     .border(0.8.dp, LeonPinColors.Border, RoundedCornerShape(6.dp)),
             ) {
-                drawRect(color = Color(bg.colorArgb))
                 when (bg) {
+                    PaperBackground.TRANSPARENT -> {
+                        val cell = size.width / 4f
+                        for (row in 0..3) {
+                            for (col in 0..3) {
+                                val light = (row + col) % 2 == 0
+                                drawRect(
+                                    color = if (light) Color(0xFFF6F7F5) else Color(0xFFD5DBD2),
+                                    topLeft = Offset(col * cell, row * cell),
+                                    size = Size(cell, cell),
+                                )
+                            }
+                        }
+                    }
                     PaperBackground.GRID_PAPER -> {
+                        drawRect(color = Color(bg.colorArgb))
                         val step = size.width / 4f
                         val lineColor = Color(0x28556055)
                         for (i in 1..3) {
@@ -1211,6 +1366,7 @@ private fun PaperBackgroundChip(
                         }
                     }
                     PaperBackground.DOT_PAPER -> {
+                        drawRect(color = Color(bg.colorArgb))
                         val step = size.width / 4f
                         val dotColor = Color(0x444B594F)
                         for (x in 1..3) {
@@ -1219,7 +1375,7 @@ private fun PaperBackgroundChip(
                             }
                         }
                     }
-                    else -> Unit
+                    else -> drawRect(color = Color(bg.colorArgb))
                 }
             }
             Spacer(modifier = Modifier.height(3.dp))

@@ -59,6 +59,7 @@ import kotlin.math.roundToInt
 @Composable
 fun ExportSheetDialog(
     hasAnimation: Boolean,
+    isTransparentBackground: Boolean = false,
     exportState: ExportUiState,
     onSelectFormat: (ExportFormat) -> Unit,
     onDismiss: () -> Unit,
@@ -125,16 +126,23 @@ fun ExportSheetDialog(
                         ExportOptionRow(
                             icon = LeonIcons.Image,
                             title = "高清照片 JPG",
-                            subtitle = "长边 2160px · 体积小，适合发小红书/朋友圈",
-                            recommended = !hasAnimation,
+                            subtitle = if (isTransparentBackground) "长边 2160px · 透明底自动铺纯白，适合小红书/朋友圈" else "长边 2160px · 体积小，适合发小红书/朋友圈",
+                            recommended = !hasAnimation && !isTransparentBackground,
                             onClick = { onSelectFormat(ExportFormat.IMAGE_JPG) },
                         )
                         ExportOptionRow(
                             icon = LeonIcons.PhotoCamera,
-                            title = "无损原图 PNG",
-                            subtitle = "长边 2160px · 无压缩细节更清晰",
-                            recommended = false,
+                            title = if (isTransparentBackground) "透明背景原图 PNG" else "无损原图 PNG",
+                            subtitle = if (isTransparentBackground) "长边 2160px · 保留完整透明背景通道" else "长边 2160px · 无压缩细节更清晰",
+                            recommended = isTransparentBackground && !hasAnimation,
                             onClick = { onSelectFormat(ExportFormat.IMAGE_PNG) },
+                        )
+                        ExportOptionRow(
+                            icon = LeonIcons.GridView,
+                            title = "九宫格切图 (3×3)",
+                            subtitle = "一键切 9 张高清 JPG 倒序入库，朋友圈顺手点选即拼整图",
+                            recommended = false,
+                            onClick = { onSelectFormat(ExportFormat.GRID_NINE_JPG) },
                         )
                         ExportOptionRow(
                             icon = LeonIcons.Movie,

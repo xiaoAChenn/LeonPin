@@ -15,6 +15,8 @@ enum class CanvasAspect(
     RATIO_1_1("1:1", 1f, 1f),
     RATIO_9_16("9:16", 9f, 16f),
     RATIO_4_3("4:3", 4f, 3f),
+    RATIO_16_9("16:9", 16f, 9f),
+    RATIO_3_2("3:2", 3f, 2f),
 }
 
 enum class SeamStyle(val label: String) {
@@ -37,6 +39,23 @@ enum class PaperBackground(
     DOT_PAPER("点阵纸", 0xFFF3F4EE),
     SAGE_TINT("鼠尾草", 0xFFE6EDE6),
     CHARCOAL("墨黑", 0xFF1E2220),
+    TRANSPARENT("透明", 0x00000000),
+}
+
+enum class DiffuseMotionPreset(val label: String) {
+    NONE("关"),
+    ICE_BLUE("冰蓝雾"),
+    SUNSET_GLOW("落日橘"),
+    SAGE_MIST("薄荷雾"),
+    LAVENDER_DREAM("薰衣草"),
+    AURORA_DARK("黑金光"),
+}
+
+enum class FalseColorPreset(val label: String) {
+    COBALT_VIOLET("蓝紫"),
+    THERMAL("热成像"),
+    DUOTONE_ROSE("复古红蓝"),
+    CYBER_ACID("赛博青粉"),
 }
 
 enum class SplitAxis {
@@ -83,6 +102,7 @@ data class SlotMedia(
     val zoom: Float = 1f,
     val isDynamic: Boolean = false,
     val frameCount: Int = 1,
+    val coverFrameIndex: Int = 0,
 )
 
 enum class BackgroundPhotoFilter(val label: String) {
@@ -92,6 +112,7 @@ enum class BackgroundPhotoFilter(val label: String) {
     FLUTED_GLASS("长虹"),
     BRUTAL_BW("粗野黑白"),
     BRUTAL_PURPLE("粗野紫"),
+    FALSE_COLOR("伪彩"),
 }
 
 enum class StickerBorderStyle(val label: String) {
@@ -119,6 +140,8 @@ enum class StickerEffectType(val label: String) {
     EDGE_FIT("贴边"),
     AFTERIMAGE_SOFT("柔光"),
     AFTERIMAGE_STREAK("光丝"),
+    PIXEL_STRETCH("拉伸"),
+    FALSE_COLOR("伪彩"),
     ASCII("ASCII"),
 }
 
@@ -222,8 +245,10 @@ data class CutoutStickerLayer(
     val asciiDensity: Float = 0.55f,
     val asciiInvert: Boolean = false,
     val asciiTintArgb: Long? = null,
+    val falseColorPreset: FalseColorPreset = FalseColorPreset.COBALT_VIOLET,
     override val isDynamic: Boolean = false,
     val frameCount: Int = 1,
+    val coverFrameIndex: Int = 0,
 ) : LayerItem {
     fun effectiveBorderStyle(): StickerBorderStyle =
         if (!borderEnabled) StickerBorderStyle.NONE else borderStyle
@@ -243,6 +268,7 @@ data class PhotoCardLayer(
     val shadowEnabled: Boolean = true,
     override val isDynamic: Boolean = false,
     val frameCount: Int = 1,
+    val coverFrameIndex: Int = 0,
 ) : LayerItem
 
 data class TextLayer(
@@ -351,6 +377,8 @@ data class CanvasDocument(
     val backgroundBlurIntensity: Float = 0f,
     val backgroundFilter: BackgroundPhotoFilter = BackgroundPhotoFilter.NONE,
     val backgroundFilterIntensity: Float = 0.55f,
+    val backgroundFalseColor: FalseColorPreset = FalseColorPreset.COBALT_VIOLET,
+    val diffuseMotion: DiffuseMotionPreset = DiffuseMotionPreset.NONE,
     val wallMode: WallModeConfig = WallModeConfig(),
 ) {
     fun effectiveBackgroundFilter(): BackgroundPhotoFilter = when {
@@ -387,13 +415,23 @@ data class CanvasDocument(
     }
 
     fun hasAnyAnimation(): Boolean =
-        dynamicMediaCount() > 0 || layers.any { it.isDynamic }
+        diffuseMotion != DiffuseMotionPreset.NONE ||
+            dynamicMediaCount() > 0 ||
+            layers.any { it.isDynamic }
 
     fun canAddDynamicMedia(): Boolean =
         dynamicMediaCount() < MAX_DYNAMIC_LAYERS
 
     fun maxDynamicFrameCount(): Int {
         var maxFrames = 1
+        if (diffuseMotion != DiffuseMotionPreset.NONE) {
+            val diffuseFrames = ((dynamicDurationMs * TARGET_DYNAMIC_FPS) / 1000L)
+                .toInt()
+                .coerceAtLeast(12)
+            if (diffuseFrames > maxFrames) {
+                maxFrames = diffuseFrames
+            }
+        }
         if (wallMode.enabled) {
             for (item in wallMode.items) {
                 if (item.isDynamic && item.frameCount > maxFrames) {

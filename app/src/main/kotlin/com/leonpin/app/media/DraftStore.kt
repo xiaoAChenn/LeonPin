@@ -7,7 +7,9 @@ import com.leonpin.core.model.BackgroundPhotoFilter
 import com.leonpin.core.model.CanvasAspect
 import com.leonpin.core.model.CanvasDocument
 import com.leonpin.core.model.CutoutStickerLayer
+import com.leonpin.core.model.DiffuseMotionPreset
 import com.leonpin.core.model.ExifWatermarkConfig
+import com.leonpin.core.model.FalseColorPreset
 import com.leonpin.core.model.LayerItem
 import com.leonpin.core.model.MAX_DYNAMIC_DURATION_MS
 import com.leonpin.core.model.NormalizedPoint
@@ -120,6 +122,8 @@ class DraftStore(context: Context) {
         put("backgroundBlurIntensity", doc.backgroundBlurIntensity.toDouble())
         put("backgroundFilter", doc.backgroundFilter.name)
         put("backgroundFilterIntensity", doc.backgroundFilterIntensity.toDouble())
+        put("backgroundFalseColor", doc.backgroundFalseColor.name)
+        put("diffuseMotion", doc.diffuseMotion.name)
         put("wallMode", serializeWallMode(doc.wallMode))
     }
 
@@ -159,6 +163,8 @@ class DraftStore(context: Context) {
         val backgroundBlurIntensity = obj.optDouble("backgroundBlurIntensity", 0.0).toFloat().coerceIn(0f, 1f)
         val backgroundFilter = enumOrDefault(obj.optString("backgroundFilter"), BackgroundPhotoFilter.NONE)
         val backgroundFilterIntensity = obj.optDouble("backgroundFilterIntensity", 0.55).toFloat().coerceIn(0f, 1f)
+        val backgroundFalseColor = enumOrDefault(obj.optString("backgroundFalseColor"), FalseColorPreset.COBALT_VIOLET)
+        val diffuseMotion = enumOrDefault(obj.optString("diffuseMotion"), DiffuseMotionPreset.NONE)
         val wallMode = obj.optJSONObject("wallMode")?.let { deserializeWallMode(it) }
             ?: WallModeConfig()
 
@@ -176,6 +182,8 @@ class DraftStore(context: Context) {
             backgroundBlurIntensity = backgroundBlurIntensity,
             backgroundFilter = backgroundFilter,
             backgroundFilterIntensity = backgroundFilterIntensity,
+            backgroundFalseColor = backgroundFalseColor,
+            diffuseMotion = diffuseMotion,
             wallMode = wallMode,
         )
     }
@@ -227,6 +235,7 @@ class DraftStore(context: Context) {
         put("zoom", media.zoom.toDouble())
         put("isDynamic", media.isDynamic)
         put("frameCount", media.frameCount)
+        put("coverFrameIndex", media.coverFrameIndex)
     }
 
     private fun deserializeSlotMedia(obj: JSONObject): SlotMedia? {
@@ -238,6 +247,7 @@ class DraftStore(context: Context) {
             zoom = obj.optDouble("zoom", 1.0).toFloat().coerceIn(0.5f, 5f),
             isDynamic = obj.optBoolean("isDynamic", false),
             frameCount = obj.optInt("frameCount", 1).coerceAtLeast(1),
+            coverFrameIndex = obj.optInt("coverFrameIndex", 0).coerceAtLeast(0),
         )
     }
 
@@ -263,8 +273,10 @@ class DraftStore(context: Context) {
             put("asciiDensity", layer.asciiDensity.toDouble())
             put("asciiInvert", layer.asciiInvert)
             if (layer.asciiTintArgb != null) put("asciiTintArgb", layer.asciiTintArgb)
+            put("falseColorPreset", layer.falseColorPreset.name)
             put("isDynamic", layer.isDynamic)
             put("frameCount", layer.frameCount)
+            put("coverFrameIndex", layer.coverFrameIndex)
         }
         is PhotoCardLayer -> JSONObject().apply {
             put("type", "photo_card")
@@ -281,6 +293,7 @@ class DraftStore(context: Context) {
             put("shadowEnabled", layer.shadowEnabled)
             put("isDynamic", layer.isDynamic)
             put("frameCount", layer.frameCount)
+            put("coverFrameIndex", layer.coverFrameIndex)
         }
         is TextLayer -> JSONObject().apply {
             put("type", "text")
@@ -349,8 +362,10 @@ class DraftStore(context: Context) {
                     asciiTintArgb = if (obj.has("asciiTintArgb") && !obj.isNull("asciiTintArgb")) {
                         obj.optLong("asciiTintArgb")
                     } else null,
+                    falseColorPreset = enumOrDefault(obj.optString("falseColorPreset"), FalseColorPreset.COBALT_VIOLET),
                     isDynamic = obj.optBoolean("isDynamic", false),
                     frameCount = obj.optInt("frameCount", 1).coerceAtLeast(1),
+                    coverFrameIndex = obj.optInt("coverFrameIndex", 0).coerceAtLeast(0),
                 )
             }
             "photo_card" -> {
@@ -369,6 +384,7 @@ class DraftStore(context: Context) {
                     shadowEnabled = obj.optBoolean("shadowEnabled", true),
                     isDynamic = obj.optBoolean("isDynamic", false),
                     frameCount = obj.optInt("frameCount", 1).coerceAtLeast(1),
+                    coverFrameIndex = obj.optInt("coverFrameIndex", 0).coerceAtLeast(0),
                 )
             }
             "text" -> {
